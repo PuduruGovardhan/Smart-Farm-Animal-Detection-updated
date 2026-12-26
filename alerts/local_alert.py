@@ -126,19 +126,59 @@ class LocalAlertSystem:
         return self.play_sound(sound_name=sound_name, volume=volume, muted=False)
 
     @staticmethod
-    def build_alert(decision: dict[str, Any], timestamp: str | None = None) -> dict[str, Any] | None:
+    def _extract_animal_name(decision: dict[str, Any]) -> str:
+        """Return animal label summary without ever labeling a person as an animal."""
+        if int(decision.get("animal_count", 0)) <= 0:
+            return ""
+        raw_labels = decision.get("labels") or []
+        from detection.classification import CATEGORY_HUMAN, classify_label
+
+        animal_labels = [
+            str(lbl).strip().replace("_", " ").title()
+            for lbl in raw_labels
+            if str(lbl).strip() and classify_label(str(lbl)) != CATEGORY_HUMAN
+        ]
+        if animal_labels:
+            return ", ".join(animal_labels)
+        return str(decision.get("object_class", "") or "").strip()
+
+    @staticmethod
+    def build_alert(
+        decision: dict[str, Any],
+        timestamp: str | None = None,
+        event_id: int | None = None,
+    ) -> dict[str, Any] | None:
         """Return alert details for a living-being intrusion, or None."""
         if not decision or not decision.get("is_intrusion"):
             return None
         event_type = str(decision.get("event_type", ""))
         if event_type not in LIVING_EVENT_TYPES:
             return None
+        try:
+            conf_val = float(decision.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            conf_val = 0.0
+        conf_val = max(0.0, min(1.0, conf_val))
+
+        event_id_int: int | None = None
+        if event_id is not None and not isinstance(event_id, bool):
+            try:
+                parsed = int(event_id)
+                if parsed > 0:
+                    event_id_int = parsed
+            except (TypeError, ValueError):
+                event_id_int = None
+
         return {
+            "event_id": event_id_int,
             "timestamp": timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "event_type": event_type,
             "status": decision.get("detection_status", ""),
             "category": decision.get("detection_status", ""),
             "message": decision.get("message", ""),
+            "animal_name": LocalAlertSystem._extract_animal_name(decision),
+            "confidence": round(conf_val, 4),
+            "confidence_pct": round(conf_val * 100.0, 1),
             "human_count": int(decision.get("human_count", 0)),
             "animal_count": int(decision.get("animal_count", 0)),
             "object_count": int(decision.get("object_count", 0)),
@@ -154,12 +194,13 @@ class LocalAlertSystem:
         sound_name: str | None = None,
         volume: Any = 100,
         muted: bool = False,
+        event_id: int | None = None,
     ) -> dict[str, Any]:
         """Build an alert and play the selected sound if enabled.
 
         Returns ``{"alert": dict|None, "sound_played": bool}``. Never raises.
         """
-        alert = self.build_alert(decision, timestamp)
+        alert = self.build_alert(decision, timestamp, event_id=event_id)
         sound_played = False
         if alert is not None and sound_enabled and not muted:
             sound_played = self.play_sound(

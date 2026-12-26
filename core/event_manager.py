@@ -172,6 +172,7 @@ class EventManager:
                     sound_name=sound["name"],
                     volume=sound["volume"],
                     muted=sound["muted"],
+                    event_id=event["event_id"],
                 )
                 result["alert"] = alert_result["alert"]
                 result["sound_played"] = alert_result["sound_played"]
@@ -228,6 +229,7 @@ class EventManager:
         save_captured_image: bool = True,
         force_save: bool = True,
         trigger_alert: bool = True,
+        play_server_sound: bool = True,
     ) -> dict[str, Any]:
         """Run decision, image save, DB insert and alert steps for external detections.
 
@@ -309,11 +311,12 @@ class EventManager:
             if trigger_alert and decision.get("is_intrusion"):
                 alert_result = self.alert_system.trigger(
                     decision,
-                    sound_enabled=sound["enabled"],
+                    sound_enabled=(sound["enabled"] and play_server_sound),
                     timestamp=timestamp,
                     sound_name=sound["name"],
                     volume=sound["volume"],
                     muted=sound["muted"],
+                    event_id=event["event_id"],
                 )
                 result["alert"] = alert_result["alert"]
                 result["sound_played"] = alert_result["sound_played"]

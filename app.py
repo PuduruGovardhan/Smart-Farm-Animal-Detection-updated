@@ -354,24 +354,64 @@ def push_result(result: dict[str, Any], state_key: str) -> None:
     alert = result.get("alert")
     if alert:
         st.session_state["latest_alert"] = alert
+        prev_id = int(st.session_state.get("auto_cam_alert_event_id", 0))
+        raw_eid = alert.get("event_id")
+        if raw_eid is not None and not isinstance(raw_eid, bool):
+            try:
+                parsed_eid = int(raw_eid)
+            except (TypeError, ValueError):
+                parsed_eid = 0
+        else:
+            parsed_eid = 0
+        # Ensure strictly monotonic integer alert ID for browser sound deduplication.
+        next_alert_id = parsed_eid if parsed_eid > prev_id else (prev_id + 1)
+        st.session_state["auto_cam_alert_event_id"] = next_alert_id
+        st.session_state["auto_cam_server_sound_played"] = bool(result.get("sound_played"))
 
 
 def render_alert_box(alert: dict[str, Any]) -> None:
     human = int(alert.get("human_count", 0))
     animal = int(alert.get("animal_count", 0))
     if human and animal:
-        title, cls, color = "HUMAN + ANIMAL INTRUSION ALERT", "human", CATEGORY_COLORS_HEX["HUMAN"]
+        title, cls, color = "HUMAN + ANIMAL DETECTED ALERT", "human", CATEGORY_COLORS_HEX["HUMAN"]
     elif human:
-        title, cls, color = "HUMAN INTRUSION ALERT", "human", CATEGORY_COLORS_HEX["HUMAN"]
+        title, cls, color = "HUMAN DETECTED ALERT", "human", CATEGORY_COLORS_HEX["HUMAN"]
     else:
-        title, cls, color = "ANIMAL INTRUSION ALERT", "animal", CATEGORY_COLORS_HEX["ANIMAL"]
+        title, cls, color = "ANIMAL DETECTED ALERT", "animal", CATEGORY_COLORS_HEX["ANIMAL"]
+
+    severity = str(alert.get("alert_level") or ("HIGH" if human else "MEDIUM")).upper()
+    sev_color = "pink" if severity == "HIGH" else ("amber" if severity == "MEDIUM" else "gray")
+
+    if alert.get("confidence_pct") is not None:
+        try:
+            conf_pct = f"{float(alert['confidence_pct']):.0f}%"
+        except (TypeError, ValueError):
+            conf_pct = "-"
+    elif alert.get("confidence") is not None:
+        try:
+            conf_pct = f"{float(alert['confidence']) * 100:.0f}%"
+        except (TypeError, ValueError):
+            conf_pct = "-"
+    else:
+        conf_pct = "-"
+
+    obj_name = str(alert.get("object_class") or alert.get("animal_name") or "-")
+    obj_count = int(alert.get("object_count", 0))
+    event_id = alert.get("event_id")
+    id_html = f" &nbsp;&middot;&nbsp; Event #{int(event_id)}" if isinstance(event_id, int) else ""
+
     st.markdown(
         f'<div class="sf-alert {cls}">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
         f'<div class="sf-alert-title" style="color:{color}">&#9888; {esc(title)}</div>'
+        f'{badge(f"Severity: {severity}", sev_color)}'
+        f'</div>'
         f'<div class="sf-alert-msg">{esc(alert.get("message", ""))}</div>'
-        f'<div class="sf-sub">Category: {esc(alert.get("category", ""))} &nbsp;&middot;&nbsp; '
-        f'Objects detected: {int(alert.get("object_count", 0))} '
-        f'(humans {human}, animals {animal}) &nbsp;&middot;&nbsp; {esc(alert.get("timestamp", ""))}</div>'
+        f'<div class="sf-sub">'
+        f'Object(s): <b>{esc(obj_name)}</b> (count: {obj_count}) &nbsp;&middot;&nbsp; '
+        f'Confidence: <b>{esc(conf_pct)}</b> &nbsp;&middot;&nbsp; '
+        f'Time: <b>{esc(alert.get("timestamp", ""))}</b>{id_html}'
+        f'</div>'
         f'</div>',
         unsafe_allow_html=True,
     )
@@ -499,6 +539,7 @@ def _run_colab_detection(
     connect_timeout: float | None = None,
     read_timeout: float | None = None,
     force_save: bool = True,
+    play_server_sound: bool = True,
 ) -> dict[str, Any]:
     """Send image bytes to Google Colab Flask /detect and persist via EventManager.
 
@@ -534,6 +575,7 @@ def _run_colab_detection(
         source_height=colab_res.get("image_height"),
         force_save=force_save,
         trigger_alert=True,
+        play_server_sound=play_server_sound,
     )
 
 
@@ -1520,6 +1562,39 @@ def _process_auto_camera_payload(
         outcome["needs_rerun"] = True
 
 
+def _render_alert_history(db: Database, limit: int = 10) -> None:
+    """Display recent living-being intrusion alerts from existing SQLite detection_events."""
+    section_title("Recent Alerts History")
+    try:
+        alerts = db.get_events(category="intrusion", limit=limit)
+    except DatabaseError as exc:
+        st.error(f"Could not read alert history: {exc}")
+        return
+    if not alerts:
+        st.markdown(
+            '<div class="sf-empty">No animal or human intrusion alerts recorded yet.</div>',
+            unsafe_allow_html=True,
+        )
+        return
+    rows_html = (
+        '<div class="sf-tr sf-th"><div>Date &amp; time</div><div>Alert</div>'
+        "<div>Object(s)</div><div>Confidence</div><div>Severity</div><div>Source</div></div>"
+    )
+    for ev in alerts:
+        severity = "HIGH" if ev.event_type in ("HUMAN_INTRUSION", "MIXED_INTRUSION") else "MEDIUM"
+        sev_color = "pink" if severity == "HIGH" else "amber"
+        rows_html += (
+            '<div class="sf-tr">'
+            f'<div class="sf-mono">{esc(ev.timestamp)}</div>'
+            f'<div>{event_type_badge(ev.event_type, ev.detection_status)}</div>'
+            f'<div>{esc(ev.object_class or "-")} (x{ev.object_count})</div>'
+            f'<div class="sf-mono">{ev.confidence * 100:.0f}%</div>'
+            f'<div>{badge(severity, sev_color)}</div>'
+            f'<div>{esc(ev.source or "-")}</div></div>'
+        )
+    st.markdown(f'<div class="sf-table">{rows_html}</div>', unsafe_allow_html=True)
+
+
 def _page_live_monitoring_auto_browser(db: Database) -> None:
     """Automatic repeated browser-camera detection for Streamlit Cloud + Colab AI."""
     colab_ready = is_colab_configured()
@@ -1699,6 +1774,12 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
     session_id = int(st.session_state.get("auto_cam_session_id", 0))
     last_ack_id = int(st.session_state.get("auto_cam_last_ack_id", 0))
     last_status_ev_id = int(st.session_state.get("auto_cam_last_status_event_id", 0))
+    alert_enabled = db.get_bool("alert_sound", True)
+    alert_muted = db.get_bool("alert_muted", False)
+    alert_sound_name = resolve_sound_name(db.get_setting("alert_sound_name", DEFAULT_ALERT_SOUND))
+    alert_volume = max(0, min(100, int(round(db.get_float("alert_volume", 70.0)))))
+    alert_event_id = int(st.session_state.get("auto_cam_alert_event_id", 0))
+    server_sound_played = bool(st.session_state.get("auto_cam_server_sound_played", False))
 
     left, right = st.columns([1.35, 1], gap="large")
     payload = None
@@ -1716,6 +1797,12 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                 max_width=640,
                 facing_mode=facing_mode,
                 detections=overlay_dets,
+                alert_event_id=alert_event_id,
+                alert_enabled=alert_enabled,
+                alert_muted=alert_muted,
+                alert_sound_name=alert_sound_name,
+                alert_volume=alert_volume,
+                server_sound_played=server_sound_played,
                 key=f"live_auto_cam_{session_id}",
                 default=None,
             )
@@ -1724,6 +1811,27 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                 f"Automatic browser camera component could not load: {exc}. "
                 "You can still capture single photos on AI Detection → Laptop Camera (Browser)."
             )
+
+    def _detect_with_browser_audio(
+        image_bytes: bytes,
+        *,
+        filename: str,
+        source: str,
+        connect_timeout: float,
+        read_timeout: float,
+        force_save: bool,
+    ) -> dict[str, Any]:
+        # Disable winsound in auto-browser mode so Windows never double-plays
+        # alongside Web Audio API playback inside the browser component.
+        return _run_colab_detection(
+            image_bytes,
+            filename=filename,
+            source=source,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            force_save=force_save,
+            play_server_sound=False,
+        )
 
     # Process component messages (strictly sequential, deduplicated, always acked).
     if isinstance(payload, dict):
@@ -1735,6 +1843,7 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                     st.session_state,
                     running=running,
                     colab_ready=colab_ready,
+                    detect_fn=_detect_with_browser_audio,
                 )
         else:
             outcome = _process_auto_camera_payload(
@@ -1742,6 +1851,7 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                 st.session_state,
                 running=running,
                 colab_ready=colab_ready,
+                detect_fn=_detect_with_browser_audio,
             )
         if outcome.get("action") == "processed_ok" and outcome.get("result"):
             push_result(outcome["result"], "live_result")
@@ -1763,6 +1873,8 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
     if last_result and last_result.get("success"):
         section_title("Latest Captured Frame & Result")
         render_result_block(last_result)
+
+    _render_alert_history(db, limit=10)
 
 
 def _page_live_monitoring_cloud(db: Database) -> None:
