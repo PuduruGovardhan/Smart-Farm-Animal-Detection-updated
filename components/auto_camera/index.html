@@ -137,7 +137,86 @@
       let errorSeq = 0;
       let captureCount = 0;
 
+      // Browser Web Audio alert state (strictly isolated from camera loop).
+      let audioCtx = null;
+      let lastPlayedAlertId = 0;
+      let alertSeeded = false;
+
+      const SOUND_PATTERNS = {
+        chime: [[523.25, 0.16], [0, 0.04], [659.25, 0.16], [0, 0.04], [783.99, 0.32]],
+        alert: [[880.0, 0.18], [0, 0.08], [880.0, 0.24]],
+        bird: [[1800.0, 0.08], [0, 0.04], [2200.0, 0.08], [0, 0.04], [1900.0, 0.08], [0, 0.04], [2400.0, 0.16]],
+        bell: [[440.0, 0.22], [554.37, 0.22], [659.25, 0.36]]
+      };
+
       const WATCHDOG_MS = 35000;
+
+      function unlockAudio() {
+        try {
+          const AudioCtor = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtor) return;
+          if (!audioCtx) {
+            audioCtx = new AudioCtor();
+          }
+          if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+            audioCtx.resume().catch(function () {});
+          }
+        } catch (e) {}
+      }
+
+      function playAlertSound(soundName, volumePct) {
+        try {
+          unlockAudio();
+          if (!audioCtx || audioCtx.state === "closed") return;
+          const vol = Math.max(0, Math.min(100, Number(volumePct)));
+          if (!Number.isFinite(vol) || vol <= 0) return;
+          const gainPeak = (vol / 100) * 0.3;
+          const pattern = SOUND_PATTERNS[soundName] || SOUND_PATTERNS.chime;
+          let t = audioCtx.currentTime + 0.01;
+          for (const step of pattern) {
+            const freq = step[0];
+            const dur = step[1];
+            if (freq > 0) {
+              const osc = audioCtx.createOscillator();
+              const gain = audioCtx.createGain();
+              osc.type = soundName === "alert" ? "square" : "sine";
+              osc.frequency.setValueAtTime(freq, t);
+              gain.gain.setValueAtTime(0.0001, t);
+              gain.gain.linearRampToValueAtTime(gainPeak, t + Math.min(0.02, dur / 4));
+              gain.gain.linearRampToValueAtTime(0.0001, t + dur);
+              osc.connect(gain);
+              gain.connect(audioCtx.destination);
+              osc.start(t);
+              osc.stop(t + dur + 0.01);
+            }
+            t += dur;
+          }
+        } catch (e) {}
+      }
+
+      function maybePlayAlertFromArgs(args, wantActive) {
+        try {
+          const rawId = Number(args.alert_event_id);
+          const alertId = Number.isInteger(rawId) && rawId > 0 ? rawId : 0;
+          if (!alertSeeded) {
+            // Seed with any pre-existing alert ID on first mount so stale alerts never replay.
+            lastPlayedAlertId = alertId;
+            alertSeeded = true;
+            return;
+          }
+          if (alertId <= lastPlayedAlertId) return;
+          lastPlayedAlertId = alertId;
+
+          const enabled = Boolean(args.alert_enabled);
+          const muted = Boolean(args.alert_muted);
+          const serverSoundPlayed = Boolean(args.server_sound_played);
+          const volumePct = args.alert_volume === undefined ? 70 : Number(args.alert_volume);
+          const soundName = String(args.alert_sound_name || "chime");
+          if (wantActive && enabled && !muted && !serverSoundPlayed && volumePct > 0) {
+            playAlertSound(soundName, volumePct);
+          }
+        } catch (e) {}
+      }
 
       function postToStreamlit(type, payload) {
         window.parent.postMessage(
@@ -442,6 +521,7 @@
 
         if (wantActive && !active) {
           active = true;
+          unlockAudio();
           startCamera();
         } else if (!wantActive && (active || stream || starting)) {
           active = false;
@@ -458,6 +538,7 @@
             );
           }
         }
+        maybePlayAlertFromArgs(args, wantActive);
         setFrameHeight();
       });
 
