@@ -160,7 +160,7 @@ class SimulationManager:
                 "error": None,
             }
         )
-        model_status = self.event_manager.detector.status()
+        model_status = self.event_manager.status()["model"]
         return {
             "simulation_mode": self.db.get_bool("simulation_mode", True),
             "monitoring": self.is_monitoring(),

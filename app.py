@@ -7,18 +7,27 @@ PIR hardware (see hardware/esp32_controller.py).
 from __future__ import annotations
 
 from datetime import date, datetime
+import hashlib
 from html import escape as esc
 from pathlib import Path
+import time
 from typing import Any
 
 import streamlit as st
 
 from backend.client import BackendClient
+from backend.colab_client import ColabCloudClient, is_colab_configured
 from core.event_manager import EventManager
 from database.db import Database, DatabaseError, EventRecord
 from detection.classification import CATEGORY_COLORS_HEX
-from detection.image_processing import ImageProcessingError, bgr_to_rgb, load_image
-from detection.object_detection import clear_detector_cache, ensure_model, get_detector
+from detection.image_processing import (
+    ImageProcessingError,
+    bgr_to_rgb,
+    draw_detections,
+    encode_jpeg,
+    load_image,
+    load_image_from_bytes,
+)
 from simulation.simulation_manager import SimulationManager
 from utils.config import (
     ALERT_SOUNDS,
@@ -59,7 +68,9 @@ def get_db() -> Database:
 
 @st.cache_resource(show_spinner=False)
 def get_manager() -> SimulationManager:
-    """Create one shared simulation manager (caches the YOLO model too)."""
+    """Create one shared simulation manager (lazily imports local YOLO detector)."""
+    from detection.object_detection import get_detector
+
     ensure_directories()
     db = get_db()
     detector = get_detector(
@@ -67,6 +78,22 @@ def get_manager() -> SimulationManager:
     )
     event_manager = EventManager(db=db, detector=detector)
     return SimulationManager(db=db, event_manager=event_manager)
+
+
+@st.cache_resource(show_spinner=False)
+def get_cloud_event_manager() -> EventManager:
+    """Event manager for cloud AI modes (never imports ObjectDetector/YOLO/PyTorch)."""
+    ensure_directories()
+    db = get_db()
+    return EventManager(db=db, detector=None, load_detector=False)
+
+
+@st.cache_resource(show_spinner=False)
+def get_cloud_manager() -> SimulationManager:
+    """Simulation manager backed by the cloud-only event manager (zero PyTorch)."""
+    ensure_directories()
+    db = get_db()
+    return SimulationManager(db=db, event_manager=get_cloud_event_manager())
 
 
 # ---------------------------------------------------------------------------
@@ -461,12 +488,163 @@ def _get_backend_client(db: Database) -> BackendClient:
     return BackendClient(base_url=url, api_key=key)
 
 
+def _run_colab_detection(
+    image_bytes: bytes,
+    *,
+    filename: str,
+    source: str,
+) -> dict[str, Any]:
+    """Send image bytes to Google Colab Flask /detect and persist via EventManager.
+
+    Never invokes local PyTorch / YOLO inference.
+    """
+    try:
+        frame = load_image_from_bytes(image_bytes)
+    except ImageProcessingError as exc:
+        return {"success": False, "error": str(exc)}
+
+    client = ColabCloudClient()
+    started = time.perf_counter()
+    colab_res = client.detect_image_bytes(image_bytes, filename=filename)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if not colab_res.get("success"):
+        return {
+            "success": False,
+            "error": colab_res.get("error") or "Google Colab Cloud AI request failed.",
+        }
+
+    return get_cloud_event_manager().process_external_detections(
+        frame,
+        colab_res.get("detections") or [],
+        source=source,
+        inference_ms=elapsed_ms,
+        cloud_count=colab_res.get("count"),
+        source_width=colab_res.get("image_width"),
+        source_height=colab_res.get("image_height"),
+        force_save=True,
+        trigger_alert=True,
+    )
+
+
+LIVE_CLOUD_DEFAULT_CAMERA_INDEX = 1
+LIVE_CLOUD_DEFAULT_INTERVAL_S = 2.0
+LIVE_CLOUD_CONNECT_TIMEOUT_S = 5.0
+LIVE_CLOUD_READ_TIMEOUT_S = 20.0
+LIVE_CLOUD_MAX_API_ERRORS = 3
+LIVE_CLOUD_MAX_CAMERA_ERRORS = 3
+LIVE_CLOUD_SOURCE = "Live Monitoring (Colab Cloud AI)"
+
+
+def _run_colab_frame_detection(
+    frame: Any,
+    *,
+    source: str,
+    filename: str = "live_frame.jpg",
+    connect_timeout: float = LIVE_CLOUD_CONNECT_TIMEOUT_S,
+    read_timeout: float = LIVE_CLOUD_READ_TIMEOUT_S,
+    force_save: bool = False,
+) -> dict[str, Any]:
+    """Encode a BGR frame to JPEG, send to Colab /detect, and persist via EventManager.
+
+    Never invokes local PyTorch / YOLO inference.
+    """
+    try:
+        jpeg_bytes = encode_jpeg(frame, quality=85)
+    except ImageProcessingError as exc:
+        return {"success": False, "error": f"Could not encode camera frame: {exc}"}
+
+    client = ColabCloudClient(
+        connect_timeout=connect_timeout,
+        read_timeout=read_timeout,
+    )
+    started = time.perf_counter()
+    colab_res = client.detect_image_bytes(jpeg_bytes, filename=filename)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if not colab_res.get("success"):
+        return {
+            "success": False,
+            "error": colab_res.get("error") or "Google Colab Cloud AI request failed.",
+        }
+
+    return get_cloud_event_manager().process_external_detections(
+        frame,
+        colab_res.get("detections") or [],
+        source=source,
+        inference_ms=elapsed_ms,
+        cloud_count=colab_res.get("count"),
+        source_width=colab_res.get("image_width"),
+        source_height=colab_res.get("image_height"),
+        force_save=force_save,
+        trigger_alert=True,
+    )
+
+
+def _is_fatal_cloud_error(message: str) -> bool:
+    """Return True for auth/config errors that should pause cloud polling immediately."""
+    lower = (message or "").lower()
+    return any(
+        token in lower
+        for token in (
+            "authentication failed",
+            "not configured",
+            "http 401",
+            "http 403",
+            "must start with http",
+        )
+    )
+
+
+def _format_detection_label(det: dict[str, Any]) -> str:
+    """Display Person distinctly from animals and other objects."""
+    raw_name = str(det.get("class_name") or det.get("animal") or "?").strip()
+    cat = str(det.get("category", "OTHER"))
+    if cat == "HUMAN":
+        return "Person"
+    return raw_name.replace("_", " ").title()
+
+
+def _render_colab_summary(result: dict[str, Any]) -> None:
+    """Display concise class names (distinguishing Person vs animals), confidence and count."""
+    detections = result.get("detections") or []
+    cloud_count = int(result.get("cloud_count", len(detections)))
+    if detections:
+        summary_items = ", ".join(
+            f"{esc(_format_detection_label(d))} [{esc(str(d.get('category', 'OTHER')))}] "
+            f"({float(d.get('confidence', 0.0)) * 100:.0f}%)"
+            for d in detections
+        )
+    else:
+        summary_items = "No people, animals or objects detected."
+    bbox_note = (
+        "Bounding boxes are drawn on the image above/below (scaled from API dimensions when needed)."
+        if result.get("has_bboxes")
+        else "Bounding boxes were not returned by the Colab API for this response."
+    )
+    st.markdown(
+        '<div class="sf-card accent-cyan">'
+        '<div class="sf-label">Google Colab Cloud AI Summary</div>'
+        f'<div class="sf-kv"><span>Detection count</span><span class="sf-mono">{cloud_count}</span></div>'
+        f'<div class="sf-kv"><span>Detected (confidence)</span><span>{summary_items}</span></div>'
+        f'<div class="sf-sub">{esc(bbox_note)}</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _effective_cloud_mode() -> bool:
+    """Return True when Cloud AI is active (explicitly selected or auto-defaulted)."""
+    mode = st.session_state.get("ai_inference_mode")
+    if mode is not None:
+        return mode == "colab"
+    return is_colab_configured()
+
+
 # ---------------------------------------------------------------------------
 # Sidebar navigation
 # ---------------------------------------------------------------------------
 def render_sidebar() -> str:
     db = get_db()
-    mgr = get_manager()
+    cloud_mode = _effective_cloud_mode()
     with st.sidebar:
         st.markdown(
             '<div class="sf-brand"><div class="sf-logo">&#127806;</div>'
@@ -482,17 +660,28 @@ def render_sidebar() -> str:
             "Navigation", PAGES, label_visibility="collapsed", key="nav_page"
         )
         st.markdown("---")
-        camera_connected = mgr.camera_connected()
-        model_loaded = mgr.event_manager.detector.is_loaded
-        monitoring = mgr.is_monitoring()
         sim_mode = db.get_bool("simulation_mode", True)
         use_api = _backend_enabled(db)
+        if cloud_mode:
+            model_badge = badge("CLOUD AI", "cyan")
+            camera_badge = badge("BROWSER", "cyan")
+            monitoring_badge = badge("CLOUD", "cyan")
+            backend_badge = badge("COLAB", "cyan")
+        else:
+            mgr = get_manager()
+            camera_connected = mgr.camera_connected()
+            model_loaded = mgr.event_manager.detector.is_loaded
+            monitoring = mgr.is_monitoring()
+            model_badge = badge("LOADED", "green") if model_loaded else badge("NOT LOADED", "pink")
+            camera_badge = badge("CONNECTED", "green") if camera_connected else badge("OFFLINE", "gray")
+            monitoring_badge = badge("ACTIVE", "green") if monitoring else badge("IDLE", "gray")
+            backend_badge = badge("API ON", "cyan") if use_api else badge("LOCAL", "green")
         rows = [
             ("Mode", badge("SIMULATION", "amber") if sim_mode else badge("HARDWARE", "cyan")),
-            ("Camera", badge("CONNECTED", "green") if camera_connected else badge("OFFLINE", "gray")),
-            ("AI Model", badge("LOADED", "green") if model_loaded else badge("NOT LOADED", "pink")),
-            ("Monitoring", badge("ACTIVE", "green") if monitoring else badge("IDLE", "gray")),
-            ("Backend", badge("API ON", "cyan") if use_api else badge("LOCAL", "green")),
+            ("Camera", camera_badge),
+            ("AI Model", model_badge),
+            ("Monitoring", monitoring_badge),
+            ("Backend", backend_badge),
         ]
         status_html = "".join(
             f'<div class="sf-kv"><span>{k}</span><span>{v}</span></div>' for k, v in rows
@@ -514,7 +703,7 @@ def render_sidebar() -> str:
 # ---------------------------------------------------------------------------
 def page_dashboard() -> None:
     db = get_db()
-    mgr = get_manager()
+    cloud_mode = _effective_cloud_mode()
     try:
         stats = db.get_stats()
         recent = db.get_events(limit=8)
@@ -523,13 +712,20 @@ def page_dashboard() -> None:
         return
 
     latest: EventRecord | None = stats["latest_event"]
-    model_loaded = mgr.event_manager.detector.is_loaded
-    camera_connected = mgr.camera_connected()
-    monitoring = mgr.is_monitoring()
+    if cloud_mode:
+        model_loaded = False
+        camera_connected = False
+        monitoring = False
+        mgr = None
+    else:
+        mgr = get_manager()
+        model_loaded = mgr.event_manager.detector.is_loaded
+        camera_connected = mgr.camera_connected()
+        monitoring = mgr.is_monitoring()
 
     page_header(
         "Farm Monitoring Dashboard",
-        "Offline AI-powered intrusion overview for your agricultural fields.",
+        "AI-powered intrusion overview for your agricultural fields.",
         mode_badge_html(),
     )
 
@@ -545,25 +741,43 @@ def page_dashboard() -> None:
     ])
 
     section_title("System Status")
-    render_cards([
-        card("System Status", "OPERATIONAL", "SQLite database ready", "green",
-             value_class="green"),
-        card("Camera Connection", "CONNECTED" if camera_connected else "DISCONNECTED",
-             ("Laptop webcam stream is active" if camera_connected
-              else f"Device index {db.get_int('camera_index', 0)} - start monitoring to connect"),
-             "green" if camera_connected else "amber",
-             value_class="green" if camera_connected else "amber"),
-        card("AI Model", "LOADED" if model_loaded else "NOT LOADED",
-             (f"{mgr.event_manager.detector.model_name} (local weights)" if model_loaded
-              else "Run setup_model.py or load it on the Settings page"),
-             "green" if model_loaded else "pink",
-             value_class="green" if model_loaded else "pink"),
-        card("Monitoring Status", "ACTIVE" if monitoring else "IDLE",
-             ("Simulated PIR monitoring is running" if monitoring
-              else "Start monitoring on Live Monitoring or Hardware Simulation"),
-             "green" if monitoring else "cyan",
-             value_class="green" if monitoring else "cyan"),
-    ])
+    if cloud_mode:
+        status_cards = [
+            card("System Status", "OPERATIONAL", "SQLite database ready", "green",
+                 value_class="green"),
+            card("Camera Connection", "BROWSER",
+                 "Use Laptop Browser Camera on the AI Detection page",
+                 "cyan", value_class="cyan"),
+            card("AI Model", "CLOUD AI",
+                 ("Google Colab Cloud AI (credentials configured)"
+                  if is_colab_configured()
+                  else "Google Colab Cloud AI (secrets missing)"),
+                 "cyan", value_class="cyan"),
+            card("Monitoring Status", "CLOUD",
+                 "Local YOLO detector skipped while Cloud AI mode is active",
+                 "cyan", value_class="cyan"),
+        ]
+    else:
+        status_cards = [
+            card("System Status", "OPERATIONAL", "SQLite database ready", "green",
+                 value_class="green"),
+            card("Camera Connection", "CONNECTED" if camera_connected else "DISCONNECTED",
+                 ("Laptop webcam stream is active" if camera_connected
+                  else f"Device index {db.get_int('camera_index', 0)} - start monitoring to connect"),
+                 "green" if camera_connected else "amber",
+                 value_class="green" if camera_connected else "amber"),
+            card("AI Model", "LOADED" if model_loaded else "NOT LOADED",
+                 (f"{mgr.event_manager.detector.model_name} (local weights)" if model_loaded
+                  else "Run setup_model.py or load it on the Settings page"),
+                 "green" if model_loaded else "pink",
+                 value_class="green" if model_loaded else "pink"),
+            card("Monitoring Status", "ACTIVE" if monitoring else "IDLE",
+                 ("Simulated PIR monitoring is running" if monitoring
+                  else "Start monitoring on Live Monitoring or Hardware Simulation"),
+                 "green" if monitoring else "cyan",
+                 value_class="green" if monitoring else "cyan"),
+        ]
+    render_cards(status_cards)
 
     # ---------------------------------------------------------- latest event
     section_title("Latest Detection")
@@ -680,6 +894,12 @@ def _show_stored_image(image_path: str, caption: str) -> None:
 # ---------------------------------------------------------------------------
 @st.fragment(run_every=0.4)
 def live_camera_view() -> None:
+    if _effective_cloud_mode():
+        st.info(
+            "Google Colab Cloud AI mode is active. Use the Laptop Browser Camera on the "
+            "**AI Detection** page for cloud inference."
+        )
+        return
     mgr = get_manager()
     if not mgr.is_monitoring():
         st.markdown(
@@ -701,9 +921,414 @@ def live_camera_view() -> None:
     show_image(bgr_to_rgb(frame), caption="Live webcam feed (laptop camera)")
 
 
+def _render_live_cloud_detection_details(result: dict[str, Any]) -> None:
+    """Compact live detection readout (avoids duplicating the live camera frame)."""
+    decision = result.get("decision") or {}
+    detections = result.get("detections") or []
+    cloud_count = int(result.get("cloud_count", len(detections)))
+    alert = result.get("alert")
+    if alert:
+        render_alert_box(alert)
+    if result.get("suppressed"):
+        st.caption(
+            "Duplicate event suppressed by cooldown. "
+            + str(decision.get("reason", ""))
+        )
+
+    det_rows = ""
+    for det in detections:
+        cat = str(det.get("category", "OTHER"))
+        color = CATEGORY_COLORS_HEX.get(cat, "#66d9ef")
+        det_rows += (
+            f'<div class="sf-det-row">'
+            f'<span style="font-weight:600">{esc(_format_detection_label(det))}</span>'
+            f'{badge(cat, category_badge_class(cat))}'
+            f'<span class="sf-mono" style="color:{color}">'
+            f'{float(det.get("confidence", 0.0)) * 100:.0f}%</span></div>'
+        )
+    if not det_rows:
+        det_rows = '<div class="sf-sub">No people, animals or objects detected in the latest frame.</div>'
+
+    if result.get("event_id"):
+        ev = result.get("event") or {}
+        record_text = f"Event #{result['event_id']} at {ev.get('timestamp', '')}"
+    elif result.get("suppressed"):
+        record_text = "Suppressed (cooldown active)"
+    else:
+        record_text = "Not recorded"
+
+    bbox_note = (
+        "Bounding boxes overlaid on the live feed (Person in pink, animals in green, other in cyan)."
+        if result.get("has_bboxes")
+        else "Bounding boxes were not returned by the Colab API for this frame."
+    )
+    st.markdown(
+        '<div class="sf-card accent-cyan">'
+        '<div class="sf-label">Latest Cloud AI Detection</div>'
+        f'<div style="margin:8px 0 10px 0">{event_type_badge(decision.get("event_type", ""), decision.get("detection_status", ""))}</div>'
+        f'<div class="sf-kv"><span>Detection count</span><span class="sf-mono">{cloud_count}</span></div>'
+        f'<div class="sf-kv"><span>Inference time</span><span class="sf-mono">{result.get("inference_ms", 0)} ms</span></div>'
+        f'<div class="sf-kv"><span>History record</span><span>{esc(record_text)}</span></div>'
+        f'<div class="sf-label" style="margin-top:10px">Detected objects</div>{det_rows}'
+        f'<div class="sf-sub" style="margin-top:6px">{esc(bbox_note)}</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment(run_every=1.0)
+def live_cloud_camera_view() -> None:
+    if not _effective_cloud_mode():
+        return
+    mgr = get_cloud_manager()
+    if not mgr.is_monitoring():
+        st.markdown(
+            '<div class="sf-empty">Monitoring is stopped. Select your Windows camera index '
+            "(Lenovo Smart Connect is often <b>1</b> or <b>2</b>) and click "
+            "<b>Start Monitoring</b>.</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    frame = mgr.get_frame()
+    if frame is None:
+        cam_errors = int(st.session_state.get("live_cloud_camera_errors", 0)) + 1
+        st.session_state["live_cloud_camera_errors"] = cam_errors
+        error = mgr.camera.status().get("error") if mgr.camera else None
+        st.warning(
+            (error or "No frame received from the camera.")
+            + f" ({cam_errors}/{LIVE_CLOUD_MAX_CAMERA_ERRORS})"
+        )
+        if cam_errors >= LIVE_CLOUD_MAX_CAMERA_ERRORS:
+            mgr.stop_monitoring()
+            st.session_state["live_cloud_camera_errors"] = 0
+            flash_message(
+                "live_message",
+                "Camera disconnected or stopped returning frames. Monitoring stopped and camera released.",
+                "error",
+            )
+            rerun_app()
+        return
+
+    st.session_state["live_cloud_camera_errors"] = 0
+    cam_index = mgr.camera.device_index if mgr.camera is not None else "?"
+    left, right = st.columns([1.35, 1], gap="large")
+
+    paused = bool(st.session_state.get("live_cloud_paused", False))
+    last_error = st.session_state.get("live_cloud_last_error")
+    err_count = int(st.session_state.get("live_cloud_error_count", 0))
+
+    if not paused and is_colab_configured():
+        interval_s = max(
+            1.0,
+            float(st.session_state.get("live_cloud_interval", LIVE_CLOUD_DEFAULT_INTERVAL_S)),
+        )
+        now = time.monotonic()
+        last_sent = float(st.session_state.get("live_cloud_last_sent_at", 0.0))
+        if now - last_sent >= interval_s:
+            # Record timestamp before the request to prevent duplicate sends on reruns.
+            st.session_state["live_cloud_last_sent_at"] = now
+            with st.spinner("Sending live frame to Google Colab Cloud AI..."):
+                result = _run_colab_frame_detection(
+                    frame,
+                    source=LIVE_CLOUD_SOURCE,
+                    connect_timeout=LIVE_CLOUD_CONNECT_TIMEOUT_S,
+                    read_timeout=LIVE_CLOUD_READ_TIMEOUT_S,
+                    force_save=False,
+                )
+            if result.get("success"):
+                st.session_state["live_cloud_error_count"] = 0
+                st.session_state["live_cloud_last_error"] = None
+                st.session_state["live_cloud_last_check"] = datetime.now().strftime("%H:%M:%S")
+                push_result(result, "live_result")
+            else:
+                err_count += 1
+                err_msg = str(result.get("error") or "Cloud detection failed.")
+                st.session_state["live_cloud_error_count"] = err_count
+                st.session_state["live_cloud_last_error"] = err_msg
+                last_error = err_msg
+                if _is_fatal_cloud_error(err_msg) or err_count >= LIVE_CLOUD_MAX_API_ERRORS:
+                    st.session_state["live_cloud_paused"] = True
+                    paused = True
+                    flash_message(
+                        "live_message",
+                        f"Cloud AI monitoring paused after {err_count} error(s): {err_msg}",
+                        "error",
+                    )
+                    rerun_app()
+
+    last_result = st.session_state.get("live_result")
+    with left:
+        if last_result and last_result.get("success") and last_result.get("has_bboxes"):
+            display_frame = draw_detections(
+                frame,
+                last_result.get("detections") or [],
+                source_width=last_result.get("image_width"),
+                source_height=last_result.get("image_height"),
+            )
+            caption = f"Live camera feed with bounding boxes (Windows device index {cam_index})"
+        else:
+            display_frame = frame
+            caption = f"Live camera feed (Windows device index {cam_index})"
+        show_image(bgr_to_rgb(display_frame), caption=caption)
+
+    with right:
+        last_check = st.session_state.get("live_cloud_last_check") or "-"
+        cooldown_left = mgr.event_manager.decision_engine.cooldown_remaining()
+        status_badge = (
+            badge("Paused (API error)", "red")
+            if paused
+            else (badge("Colab active", "green") if is_colab_configured() else badge("Secrets missing", "amber"))
+        )
+        st.markdown(
+            '<div class="sf-badge-row" style="margin-bottom:8px">'
+            + status_badge
+            + badge(f"Last check: {last_check}", "cyan")
+            + badge(f"Cooldown: {cooldown_left:.0f}s", "amber")
+            + (badge(f"Errors: {err_count}/{LIVE_CLOUD_MAX_API_ERRORS}", "red") if err_count else "")
+            + '</div>',
+            unsafe_allow_html=True,
+        )
+        if paused and last_error:
+            st.error(
+                f"Cloud AI calls are paused: {last_error} "
+                "Click Resume Cloud AI or Stop/Start Monitoring to retry."
+            )
+        elif last_error:
+            st.warning(f"Latest Cloud AI error ({err_count}/{LIVE_CLOUD_MAX_API_ERRORS}): {last_error}")
+
+        if last_result and last_result.get("success"):
+            _render_live_cloud_detection_details(last_result)
+        else:
+            st.markdown(
+                '<div class="sf-empty">Waiting for the first Google Colab Cloud AI response...</div>',
+                unsafe_allow_html=True,
+            )
+
+
+def _page_live_monitoring_cloud(db: Database) -> None:
+    """Cloud AI Live Monitoring using a Windows webcam (e.g. Lenovo Smart Connect)."""
+    mgr = get_cloud_manager()
+    monitoring = mgr.is_monitoring()
+    colab_ready = is_colab_configured()
+    paused = bool(st.session_state.get("live_cloud_paused", False))
+
+    page_header(
+        "Live Monitoring",
+        "Continuously monitor a Windows webcam (e.g. Lenovo Smart Connect) with Google Colab Cloud AI.",
+        mode_badge_html()
+        + badge("Google Colab Cloud AI", "cyan")
+        + (badge("Monitoring active", "green") if monitoring else badge("Monitoring stopped", "gray"))
+        + (badge("Cloud paused", "red") if paused and monitoring else ""),
+    )
+
+    if not colab_ready:
+        st.warning(
+            "Google Colab Cloud AI is not configured yet. Add COLAB_API_URL and COLAB_API_KEY "
+            "to .streamlit/secrets.toml or environment variables before starting cloud detection."
+        )
+    else:
+        st.markdown(
+            '<div class="sf-mode-banner hardware"><b>CLOUD AI LIVE MONITORING</b> &nbsp;|&nbsp; '
+            "Frames are captured from your selected Windows webcam (such as Lenovo Smart Connect) "
+            'and sent to your Colab <span class="sf-mono">/detect</span> endpoint at the configured '
+            "interval. Local PyTorch / YOLO is never initialized. Duplicate events inside the "
+            "cooldown period are suppressed automatically.</div>",
+            unsafe_allow_html=True,
+        )
+
+    show_flash_message("live_message")
+
+    if "live_cloud_camera_index" not in st.session_state:
+        st.session_state["live_cloud_camera_index"] = LIVE_CLOUD_DEFAULT_CAMERA_INDEX
+    if "live_cloud_interval" not in st.session_state:
+        st.session_state["live_cloud_interval"] = LIVE_CLOUD_DEFAULT_INTERVAL_S
+
+    cfg_cols = st.columns([1.1, 1.1, 2.2], gap="medium")
+    with cfg_cols[0]:
+        selected_index = st.number_input(
+            "Camera Device Index",
+            min_value=0,
+            max_value=10,
+            step=1,
+            key="live_cloud_camera_index",
+            help="0 is usually the built-in laptop webcam; Lenovo Smart Connect is often 1 or 2.",
+        )
+    with cfg_cols[1]:
+        st.number_input(
+            "Cloud Detection Interval (seconds)",
+            min_value=1.0,
+            max_value=30.0,
+            step=0.5,
+            key="live_cloud_interval",
+            help="Minimum time between consecutive frames sent to Google Colab Cloud AI.",
+        )
+    with cfg_cols[2]:
+        st.markdown(
+            '<div class="sf-sub" style="margin-top:26px">'
+            "Tip: Close other apps using the phone camera before clicking <b>Start Monitoring</b>. "
+            "If running on Streamlit Community Cloud instead of Windows locally, use "
+            "<b>AI Detection &rarr; Laptop Camera (Browser)</b>.</div>",
+            unsafe_allow_html=True,
+        )
+
+    controls = st.columns([1.15, 1.15, 1.35, 1.1, 1.25], gap="small")
+    with controls[0]:
+        start_clicked = st.button(
+            "Start Monitoring",
+            type="primary",
+            key="live_cloud_start",
+            disabled=not colab_ready,
+            width="stretch",
+        )
+    with controls[1]:
+        stop_clicked = st.button(
+            "Stop Monitoring",
+            key="live_cloud_stop",
+            disabled=not monitoring,
+            width="stretch",
+        )
+    with controls[2]:
+        capture_clicked = st.button(
+            "Capture & Analyze Now",
+            key="live_cloud_capture",
+            disabled=not colab_ready,
+            width="stretch",
+        )
+    with controls[3]:
+        resume_clicked = st.button(
+            "Resume Cloud AI",
+            key="live_cloud_resume",
+            disabled=not (monitoring and paused),
+            width="stretch",
+        )
+    with controls[4]:
+        clear_clicked = st.button(
+            "Clear Result",
+            key="live_cloud_clear",
+            width="stretch",
+        )
+
+    if start_clicked:
+        try:
+            db.set_setting("camera_index", int(selected_index))
+        except DatabaseError as exc:
+            flash_message("live_message", f"Could not save camera index: {exc}", "error")
+            rerun_app()
+        if mgr.is_monitoring():
+            mgr.stop_monitoring()
+        st.session_state["live_cloud_error_count"] = 0
+        st.session_state["live_cloud_camera_errors"] = 0
+        st.session_state["live_cloud_paused"] = False
+        st.session_state["live_cloud_last_error"] = None
+        st.session_state["live_cloud_last_sent_at"] = 0.0
+        ok, message = mgr.start_monitoring()
+        if ok:
+            flash_message(
+                "live_message",
+                f"Cloud AI live monitoring started on camera index {int(selected_index)}.",
+                "success",
+            )
+        else:
+            flash_message("live_message", message, "error")
+        rerun_app()
+
+    if stop_clicked:
+        mgr.stop_monitoring()
+        st.session_state["live_cloud_paused"] = False
+        st.session_state["live_cloud_camera_errors"] = 0
+        st.session_state["live_cloud_last_sent_at"] = 0.0
+        flash_message("live_message", "Monitoring stopped. Camera released.", "info")
+        rerun_app()
+
+    if resume_clicked:
+        st.session_state["live_cloud_paused"] = False
+        st.session_state["live_cloud_error_count"] = 0
+        st.session_state["live_cloud_last_error"] = None
+        st.session_state["live_cloud_last_sent_at"] = 0.0
+        flash_message("live_message", "Cloud AI polling resumed.", "info")
+        rerun_app()
+
+    if clear_clicked:
+        st.session_state.pop("live_result", None)
+        st.session_state.pop("live_cloud_last_error", None)
+        rerun_app()
+
+    if capture_clicked:
+        was_monitoring = mgr.is_monitoring()
+        try:
+            db.set_setting("camera_index", int(selected_index))
+        except DatabaseError:
+            pass
+        if not was_monitoring:
+            ok, message = mgr.connect_camera()
+            if not ok:
+                flash_message("live_message", message, "error")
+                rerun_app()
+        frame = mgr.get_frame()
+        if not was_monitoring:
+            mgr.disconnect_camera()
+        if frame is None:
+            err = mgr.camera.status().get("error") if mgr.camera else None
+            flash_message("live_message", err or "Could not capture a frame from the camera.", "error")
+            rerun_app()
+        st.session_state["live_cloud_last_sent_at"] = time.monotonic()
+        with st.spinner("Sending frame to Google Colab Cloud AI..."):
+            result = _run_colab_frame_detection(
+                frame,
+                source=LIVE_CLOUD_SOURCE,
+                connect_timeout=LIVE_CLOUD_CONNECT_TIMEOUT_S,
+                read_timeout=LIVE_CLOUD_READ_TIMEOUT_S,
+                force_save=True,
+            )
+        if result.get("success"):
+            st.session_state["live_cloud_error_count"] = 0
+            st.session_state["live_cloud_last_error"] = None
+            st.session_state["live_cloud_last_check"] = datetime.now().strftime("%H:%M:%S")
+            push_result(result, "live_result")
+            flash_message("live_message", "Frame analyzed with Google Colab Cloud AI.", "success")
+        else:
+            st.session_state["live_cloud_last_error"] = result.get("error")
+            flash_message("live_message", result.get("error") or "Cloud detection failed.", "error")
+        rerun_app()
+
+    camera_status = mgr.camera.status() if mgr.camera is not None else None
+    cooldown_s = db.get_int("cooldown_seconds", 10)
+    cooldown_left = mgr.event_manager.decision_engine.cooldown_remaining()
+    st.markdown(
+        '<div class="sf-badge-row" style="margin: 4px 0 10px 0">'
+        + (badge("Camera connected", "green") if mgr.camera_connected()
+           else badge("Camera disconnected", "gray"))
+        + (badge("API configured", "green") if colab_ready else badge("Secrets missing", "amber"))
+        + badge(f"Interval: {float(st.session_state['live_cloud_interval']):.1f}s", "cyan")
+        + badge(f"Cooldown: {cooldown_s}s ({cooldown_left:.0f}s left)", "amber")
+        + (badge(f"Camera error: {camera_status.get('error')}", "red")
+           if camera_status and camera_status.get("error") else "")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    section_title("Camera Feed")
+    if hasattr(st, "fragment"):
+        live_cloud_camera_view()
+    else:  # pragma: no cover - very old Streamlit
+        st.info("Upgrade Streamlit to enable automatic live frame updates.")
+
+    if not monitoring:
+        result = st.session_state.get("live_result")
+        if result:
+            section_title("Last Detection Result")
+            if result.get("via_colab"):
+                _render_colab_summary(result)
+            render_result_block(result)
+
+
 def page_live_monitoring() -> None:
-    mgr = get_manager()
     db = get_db()
+    if _effective_cloud_mode():
+        _page_live_monitoring_cloud(db)
+        return
+    mgr = get_manager()
     monitoring = mgr.is_monitoring()
     page_header(
         "Live Monitoring",
@@ -810,92 +1435,299 @@ def page_live_monitoring() -> None:
 # Page: AI Detection
 # ---------------------------------------------------------------------------
 def page_ai_detection() -> None:
-    mgr = get_manager()
     db = get_db()
-    detector = mgr.event_manager.detector
     use_api = _backend_enabled(db)
-    header_badges = (
-        badge("Backend API", "cyan")
-        if use_api
-        else badge(f"Model: {detector.model_name}", "cyan")
-        + (badge("Model loaded", "green") if detector.is_loaded else badge("Model not loaded", "pink"))
-    )
+    use_colab = _effective_cloud_mode()
+    mgr = None if use_colab else get_manager()
+    detector = mgr.event_manager.detector if mgr is not None else None
+
+    if use_colab:
+        colab_ready = is_colab_configured()
+        header_badges = badge("Google Colab Cloud AI", "cyan") + (
+            badge("API configured", "green") if colab_ready else badge("Secrets missing", "amber")
+        )
+    elif use_api:
+        header_badges = badge("Backend API", "cyan")
+    else:
+        header_badges = (
+            badge(f"Model: {detector.model_name}", "cyan")
+            + (badge("Model loaded", "green") if detector.is_loaded else badge("Model not loaded", "pink"))
+        )
     page_header(
         "AI Object Detection",
-        "Upload an image to test YOLO detection and human / animal classification.",
+        "Upload an image or capture a laptop camera photo to test YOLO detection and human / animal classification.",
         header_badges,
     )
 
-    if not use_api and not detector.is_loaded:
+    inference_mode = st.radio(
+        "AI Inference Mode",
+        ["default", "colab"],
+        horizontal=True,
+        format_func=lambda key: (
+            "Google Colab Cloud AI"
+            if key == "colab"
+            else ("Backend API (Configured)" if use_api else "Local AI (YOLO)")
+        ),
+        key="ai_inference_mode",
+    )
+    use_colab = inference_mode == "colab"
+    if not use_colab and mgr is None:
+        mgr = get_manager()
+        detector = mgr.event_manager.detector
+
+    if use_colab and not is_colab_configured():
+        st.warning(
+            "Google Colab Cloud AI is not configured yet. Add COLAB_API_URL and COLAB_API_KEY "
+            "to .streamlit/secrets.toml or environment variables before running cloud detection."
+        )
+    elif not use_colab and not use_api and detector is not None and not detector.is_loaded:
         st.error(
             "The AI model is not loaded. "
             + (detector.error or "Model file is missing.")
             + " Run 'python setup_model.py' once with internet access, or use the Settings page."
         )
 
-    section_title("Upload Test Image")
-    uploaded = st.file_uploader(
-        "Choose an image file (JPG, PNG, BMP or WebP)",
-        type=["jpg", "jpeg", "png", "bmp", "webp"],
-        key="ai_upload",
+    input_source = st.radio(
+        "Input Source",
+        ["Upload Image", "Laptop Camera (Browser)"],
+        horizontal=True,
+        key="ai_input_source",
     )
-    if use_api:
-        api_url = str(db.get_setting("backend_api_url", "http://localhost:8000"))
-        st.markdown(
-            f'<div class="sf-sub">Backend API mode is active. Images are sent to '
-            f'<span class="sf-mono">{esc(api_url)}/api/detect</span> for inference and storage.</div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            '<div class="sf-sub">The image is processed locally with the YOLO model. '
-            "Each analysis is stored as a Manual Upload event (duplicate events inside the "
-            "cooldown period are suppressed).</div>",
-            unsafe_allow_html=True,
-        )
-    button_cols = st.columns([1, 1, 3])
-    with button_cols[0]:
-        analyze_clicked = st.button(
-            "Analyze Image", type="primary", key="ai_analyze",
-            disabled=uploaded is None, width="stretch",
-        )
-    with button_cols[1]:
-        clear_clicked = st.button("Clear Result", key="ai_clear", width="stretch")
 
-    if clear_clicked:
-        st.session_state.pop("ai_result", None)
-        st.session_state.pop("ai_message", None)
-        rerun_app()
-    if analyze_clicked and uploaded is not None:
-        if use_api:
-            client = _get_backend_client(db)
-            with st.spinner("Sending image to Backend API..."):
-                result = client.detect_image_bytes(
-                    uploaded.getvalue(),
-                    filename=uploaded.name or "upload.jpg",
-                    source="Manual Upload (API)",
-                    force_save=True,
-                    include_image=True,
-                )
+    if input_source == "Upload Image":
+        section_title("Upload Test Image")
+        uploaded = st.file_uploader(
+            "Choose an image file (JPG, PNG, BMP or WebP)",
+            type=["jpg", "jpeg", "png", "bmp", "webp"],
+            key="ai_upload",
+        )
+        if use_colab:
+            st.markdown(
+                '<div class="sf-sub">Google Colab Cloud AI mode is active. Images are sent via '
+                "HTTP POST to the configured Colab <span class=\"sf-mono\">/detect</span> endpoint "
+                "using your secret API key. No local PyTorch inference is used.</div>",
+                unsafe_allow_html=True,
+            )
+        elif use_api:
+            api_url = str(db.get_setting("backend_api_url", "http://localhost:8000"))
+            st.markdown(
+                f'<div class="sf-sub">Backend API mode is active. Images are sent to '
+                f'<span class="sf-mono">{esc(api_url)}/api/detect</span> for inference and storage.</div>',
+                unsafe_allow_html=True,
+            )
         else:
-            with st.spinner("Running local AI detection..."):
-                result = mgr.event_manager.process_image_bytes(
-                    uploaded.getvalue(), source="Manual Upload", force_save=True, trigger_alert=True
-                )
-        if result.get("success"):
-            push_result(result, "ai_result")
-            flash_message("ai_message", "Analysis complete.", "success")
-        else:
+            st.markdown(
+                '<div class="sf-sub">The image is processed locally with the YOLO model. '
+                "Each analysis is stored as a Manual Upload event (duplicate events inside the "
+                "cooldown period are suppressed).</div>",
+                unsafe_allow_html=True,
+            )
+        button_cols = st.columns([1, 1, 3])
+        with button_cols[0]:
+            analyze_clicked = st.button(
+                "Analyze Image", type="primary", key="ai_analyze",
+                disabled=uploaded is None, width="stretch",
+            )
+        with button_cols[1]:
+            clear_clicked = st.button("Clear Result", key="ai_clear", width="stretch")
+
+        if clear_clicked:
             st.session_state.pop("ai_result", None)
-            flash_message("ai_message", result.get("error") or "Analysis failed.", "error")
-        rerun_app()
+            st.session_state.pop("ai_message", None)
+            rerun_app()
+        if analyze_clicked and uploaded is not None:
+            if use_colab:
+                with st.spinner("Sending image to Google Colab Cloud AI..."):
+                    result = _run_colab_detection(
+                        uploaded.getvalue(),
+                        filename=uploaded.name or "upload.jpg",
+                        source="Manual Upload (Colab Cloud AI)",
+                    )
+            elif use_api:
+                client = _get_backend_client(db)
+                with st.spinner("Sending image to Backend API..."):
+                    result = client.detect_image_bytes(
+                        uploaded.getvalue(),
+                        filename=uploaded.name or "upload.jpg",
+                        source="Manual Upload (API)",
+                        force_save=True,
+                        include_image=True,
+                    )
+            else:
+                with st.spinner("Running local AI detection..."):
+                    result = mgr.event_manager.process_image_bytes(
+                        uploaded.getvalue(), source="Manual Upload", force_save=True, trigger_alert=True
+                    )
+            if result.get("success"):
+                push_result(result, "ai_result")
+                flash_message("ai_message", "Analysis complete.", "success")
+            else:
+                st.session_state.pop("ai_result", None)
+                flash_message("ai_message", result.get("error") or "Analysis failed.", "error")
+            rerun_app()
+    else:
+        section_title("Capture Photo (Laptop Browser Camera)")
+        if use_colab:
+            st.markdown(
+                '<div class="sf-sub">Google Colab Cloud AI mode is active. Newly captured photos '
+                'are sent automatically to your Colab <span class="sf-mono">/detect</span> endpoint '
+                "using your secret API key (once per capture, without re-sending on reruns). "
+                "No local PyTorch inference is used.</div>",
+                unsafe_allow_html=True,
+            )
+        elif use_api:
+            api_url = str(db.get_setting("backend_api_url", "http://localhost:8000"))
+            st.markdown(
+                f'<div class="sf-sub">Backend API mode is active. Captured photos are sent to '
+                f'<span class="sf-mono">{esc(api_url)}/api/detect</span> for inference and storage.</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="sf-sub">Capture a photo with your laptop camera, then click '
+                "<b>Analyze Camera Photo</b> to run YOLO detection locally. Each analysis is stored "
+                "as a Laptop Browser Camera event (duplicate events inside the cooldown period are "
+                "suppressed). If camera access is denied, allow camera permission in your browser "
+                "settings and reload the page.</div>",
+                unsafe_allow_html=True,
+            )
+
+        camera_photo = None
+        try:
+            camera_photo = st.camera_input(
+                "Take a photo with your laptop browser camera",
+                key="ai_camera_input",
+            )
+        except Exception as exc:
+            st.error(
+                f"Browser camera is unavailable: {exc}. "
+                "Check browser camera permissions or switch to Upload Image."
+            )
+
+        photo_bytes: bytes = b""
+        photo_hash = ""
+        camera_ready = False
+        if camera_photo is not None:
+            try:
+                photo_bytes = camera_photo.getvalue()
+                if not photo_bytes:
+                    st.warning("The captured photo is empty. Please take another photo.")
+                else:
+                    preview_frame = load_image_from_bytes(photo_bytes)
+                    show_image(
+                        bgr_to_rgb(preview_frame),
+                        caption="Captured camera photo (ready to analyze)",
+                    )
+                    photo_hash = hashlib.sha256(photo_bytes).hexdigest()
+                    camera_ready = True
+            except ImageProcessingError as exc:
+                st.warning(f"Could not read the captured camera photo: {exc}")
+            except Exception as exc:
+                st.warning(f"Could not load the captured camera photo: {exc}")
+        else:
+            st.session_state.pop("colab_last_photo_hash", None)
+            hint = (
+                "No camera photo captured yet. Allow browser camera access if prompted "
+                "and click Take Photo to send it automatically to Google Colab Cloud AI."
+                if use_colab
+                else "No camera photo captured yet. Allow browser camera access if prompted, "
+                "click Take Photo, then click Analyze Camera Photo."
+            )
+            st.info(hint)
+
+        button_cols = st.columns([1.3, 1, 2.7])
+        with button_cols[0]:
+            cam_btn_label = "Re-analyze with Colab" if use_colab else "Analyze Camera Photo"
+            cam_analyze_clicked = st.button(
+                cam_btn_label, type="primary", key="ai_camera_analyze",
+                disabled=not camera_ready, width="stretch",
+            )
+        with button_cols[1]:
+            cam_clear_clicked = st.button("Clear Result", key="ai_camera_clear", width="stretch")
+
+        if cam_clear_clicked:
+            st.session_state.pop("ai_result", None)
+            st.session_state.pop("ai_message", None)
+            rerun_app()
+
+        auto_send_colab = (
+            use_colab
+            and camera_ready
+            and st.session_state.get("colab_last_photo_hash") != photo_hash
+        )
+        if cam_analyze_clicked or auto_send_colab:
+            if not photo_bytes:
+                flash_message(
+                    "ai_message",
+                    "No camera photo to analyze. Please capture a photo first.",
+                    "warning",
+                )
+                rerun_app()
+            if use_colab:
+                st.session_state["colab_last_photo_hash"] = photo_hash
+            try:
+                if use_colab:
+                    with st.spinner("Sending photo to Google Colab Cloud AI..."):
+                        result = _run_colab_detection(
+                            photo_bytes,
+                            filename=getattr(camera_photo, "name", None) or "browser_camera.jpg",
+                            source="Laptop Browser Camera (Colab Cloud AI)",
+                        )
+                elif use_api:
+                    client = _get_backend_client(db)
+                    with st.spinner("Sending camera photo to Backend API..."):
+                        result = client.detect_image_bytes(
+                            photo_bytes,
+                            filename=getattr(camera_photo, "name", None) or "browser_camera.jpg",
+                            source="Laptop Browser Camera (API)",
+                            force_save=True,
+                            include_image=True,
+                        )
+                else:
+                    with st.spinner("Running local AI detection on camera photo..."):
+                        result = mgr.event_manager.process_image_bytes(
+                            photo_bytes,
+                            source="Laptop Browser Camera",
+                            force_save=True,
+                            trigger_alert=True,
+                        )
+            except Exception as exc:
+                result = {"success": False, "error": f"Detection failed: {exc}"}
+
+            if result.get("success"):
+                push_result(result, "ai_result")
+                msg = (
+                    "Google Colab Cloud AI analysis complete."
+                    if use_colab
+                    else "Camera photo analysis complete."
+                )
+                flash_message("ai_message", msg, "success")
+            else:
+                st.session_state.pop("ai_result", None)
+                flash_message(
+                    "ai_message",
+                    result.get("error") or "Camera photo analysis failed.",
+                    "error",
+                )
+            rerun_app()
 
     show_flash_message("ai_message")
 
     result = st.session_state.get("ai_result")
     if result:
         section_title("Detection Result")
+        if result.get("via_colab"):
+            _render_colab_summary(result)
         render_result_block(result)
+    elif input_source == "Laptop Camera (Browser)":
+        empty_text = (
+            "Capture a photo to send it automatically to <b>Google Colab Cloud AI</b> "
+            "and see detected animals, confidence scores and detection count."
+            if use_colab
+            else "Capture a photo and click <b>Analyze Camera Photo</b> to see "
+            "bounding boxes, confidence scores and the classification result."
+        )
+        st.markdown(f'<div class="sf-empty">{empty_text}</div>', unsafe_allow_html=True)
     else:
         st.markdown(
             '<div class="sf-empty">Upload an image and click <b>Analyze Image</b> to see '
@@ -1047,8 +1879,9 @@ def _render_history_card(ev: EventRecord, db: Database) -> None:
 # Page: Hardware Simulation
 # ---------------------------------------------------------------------------
 def page_hardware_simulation() -> None:
-    mgr = get_manager()
     db = get_db()
+    cloud_mode = _effective_cloud_mode()
+    mgr = get_cloud_manager() if cloud_mode else get_manager()
     status = mgr.status()
     pir_status = status["pir"]
     camera_status = status["camera"]
@@ -1059,6 +1892,7 @@ def page_hardware_simulation() -> None:
         "Hardware Simulation",
         "Test motion triggers, webcam capture and image upload without physical hardware.",
         (badge("Simulation mode", "amber") if sim_mode else badge("Hardware mode", "cyan"))
+        + (badge("Google Colab Cloud AI", "cyan") if cloud_mode else "")
         + (badge("Monitoring active", "green") if status["monitoring"] else badge("Monitoring stopped", "gray")),
     )
 
@@ -1074,6 +1908,25 @@ def page_hardware_simulation() -> None:
             "only in this version, so the simulated PIR and laptop webcam are still used for testing."
         )
     show_flash_message("sim_message")
+
+    if cloud_mode:
+        ai_card = card(
+            "AI Inference",
+            "CLOUD AI",
+            ("Google Colab Cloud AI (configured)"
+             if is_colab_configured()
+             else "Google Colab Cloud AI (secrets missing)"),
+            "cyan",
+            value_class="cyan",
+        )
+    else:
+        ai_card = card(
+            "AI Model",
+            "LOADED" if model_status["loaded"] else "NOT LOADED",
+            str(model_status["model_name"]),
+            "green" if model_status["loaded"] else "pink",
+            value_class="green" if model_status["loaded"] else "pink",
+        )
 
     render_cards([
         card(
@@ -1097,13 +1950,7 @@ def page_hardware_simulation() -> None:
             "green" if status["monitoring"] else "cyan",
             value_class="green" if status["monitoring"] else "cyan",
         ),
-        card(
-            "AI Model",
-            "LOADED" if model_status["loaded"] else "NOT LOADED",
-            str(model_status["model_name"]),
-            "green" if model_status["loaded"] else "pink",
-            value_class="green" if model_status["loaded"] else "pink",
-        ),
+        ai_card,
     ])
 
     # ---------------------------------------------------------- PIR controls
@@ -1138,6 +1985,14 @@ def page_hardware_simulation() -> None:
         flash_message("sim_message", "Monitoring stopped. Camera released.", "info")
         rerun_app()
     if motion_clicked:
+        if cloud_mode:
+            flash_message(
+                "sim_message",
+                "Local YOLO inference is disabled in Google Colab Cloud AI mode. "
+                "Use Manual Image Upload below or AI Detection (Browser Camera).",
+                "info",
+            )
+            rerun_app()
         result = mgr.simulate_motion()
         if result.get("success"):
             push_result(result, "sim_result")
@@ -1149,6 +2004,14 @@ def page_hardware_simulation() -> None:
         flash_message("sim_message", "Simulated PIR set to no motion.", "info")
         rerun_app()
     if capture_clicked:
+        if cloud_mode:
+            flash_message(
+                "sim_message",
+                "Local YOLO inference is disabled in Google Colab Cloud AI mode. "
+                "Use Manual Image Upload below or AI Detection (Browser Camera).",
+                "info",
+            )
+            rerun_app()
         result = mgr.capture_now("Manual Capture (Simulation)")
         if result.get("success"):
             push_result(result, "sim_result")
@@ -1200,13 +2063,21 @@ def page_hardware_simulation() -> None:
         "Process Uploaded Image", key="sim_process_upload",
         disabled=sim_upload is None, type="primary",
     ):
-        with st.spinner("Running local AI detection..."):
-            result = mgr.event_manager.process_image_bytes(
-                sim_upload.getvalue(),
-                source="Manual Upload (Simulation)",
-                force_save=True,
-                trigger_alert=True,
-            )
+        if cloud_mode:
+            with st.spinner("Sending image to Google Colab Cloud AI..."):
+                result = _run_colab_detection(
+                    sim_upload.getvalue(),
+                    filename=sim_upload.name or "simulation_upload.jpg",
+                    source="Manual Upload (Colab Cloud AI - Simulation)",
+                )
+        else:
+            with st.spinner("Running local AI detection..."):
+                result = mgr.event_manager.process_image_bytes(
+                    sim_upload.getvalue(),
+                    source="Manual Upload (Simulation)",
+                    force_save=True,
+                    trigger_alert=True,
+                )
         if result.get("success"):
             push_result(result, "sim_result")
             flash_message("sim_message", "Uploaded image processed.", "success")
@@ -1557,7 +2428,9 @@ def page_hardware_setup() -> None:
 # ---------------------------------------------------------------------------
 def page_settings() -> None:
     db = get_db()
-    mgr = get_manager()
+    cloud_mode = _effective_cloud_mode()
+    mgr = None if cloud_mode else get_manager()
+    event_mgr = get_cloud_event_manager() if cloud_mode else mgr.event_manager
     settings = db.get_all_settings()
     page_header(
         "Settings",
@@ -1649,9 +2522,9 @@ def page_settings() -> None:
             db.set_setting("image_storage_dir", image_dir_clean.replace("\\", "/"))
             db.set_setting("auto_capture", str(bool(auto_capture)).lower())
             db.set_setting("simulation_mode", str(bool(simulation_mode)).lower())
-            mgr.event_manager.decision_engine.set_cooldown(float(cooldown))
+            event_mgr.decision_engine.set_cooldown(float(cooldown))
             # Reconnect the camera if the device index changed while connected.
-            if mgr.camera is not None and mgr.camera.device_index != int(camera_index):
+            if mgr is not None and mgr.camera is not None and mgr.camera.device_index != int(camera_index):
                 was_monitoring = mgr.is_monitoring()
                 mgr.stop_monitoring()
                 if was_monitoring:
@@ -1670,7 +2543,7 @@ def page_settings() -> None:
                 "alert_sound_enabled", "alert_sound_muted",
             ):
                 st.session_state.pop(widget_key, None)
-            mgr.event_manager.decision_engine.set_cooldown(
+            event_mgr.decision_engine.set_cooldown(
                 float(DEFAULT_SETTINGS["cooldown_seconds"])
             )
             flash_message("settings_message", "Settings reset to default values.", "success")
@@ -1679,55 +2552,78 @@ def page_settings() -> None:
         rerun_app()
 
     # ------------------------------------------------------------- AI model
-    section_title("AI Model")
-    detector = mgr.event_manager.detector
-    model_status = detector.status()
-    st.markdown(
-        '<div class="sf-card accent-green">'
-        + _kv_html("Model file", model_status["model_path"])
-        + _kv_html("Model exists on disk", "Yes" if model_status["model_exists"] else "No")
-        + _kv_html("Model loaded", "Yes" if model_status["loaded"] else "No")
-        + _kv_html("Confidence threshold", f"{model_status['confidence_threshold']:.2f}")
-        + (_kv_html("Last error", model_status["error"]) if model_status["error"] else "")
-        + '<div class="sf-sub" style="margin-top:8px">The model is downloaded once and stored '
-        "locally in models/. After setup, inference works without internet.</div></div>",
-        unsafe_allow_html=True,
-    )
-    model_cols = st.columns([1.3, 1.3, 3])
-    with model_cols[0]:
-        if st.button("Download / Load Model", key="settings_download_model", width="stretch"):
-            with st.spinner("Checking model file (download needs internet once)..."):
-                try:
-                    target = ensure_model(db.get_model_path(), download=True)
-                    clear_detector_cache()
-                    new_detector = get_detector(
-                        target, db.get_float("confidence_threshold", 0.45)
+    section_title("AI Inference Status")
+    if cloud_mode:
+        from backend.colab_client import get_colab_config
+
+        colab_url, colab_key = get_colab_config()
+        st.markdown(
+            '<div class="sf-card accent-cyan">'
+            + _kv_html("Active mode", "Google Colab Cloud AI")
+            + _kv_html("COLAB_API_URL configured", "Yes" if bool(colab_url) else "No")
+            + _kv_html("COLAB_API_KEY configured", "Yes" if bool(colab_key) else "No")
+            + _kv_html("Local PyTorch / YOLO", "Skipped (not initialized in Cloud AI mode)")
+            + '<div class="sf-sub" style="margin-top:8px">Cloud AI status is independent of '
+            "the local YOLO model. To manage or load local weights, explicitly switch to "
+            "<b>Local AI (YOLO)</b> on the <b>AI Detection</b> page.</div></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        detector = mgr.event_manager.detector
+        model_status = detector.status()
+        st.markdown(
+            '<div class="sf-card accent-green">'
+            + _kv_html("Active mode", "Local AI (YOLO)")
+            + _kv_html("Model file", model_status["model_path"])
+            + _kv_html("Model exists on disk", "Yes" if model_status["model_exists"] else "No")
+            + _kv_html("Model loaded", "Yes" if model_status["loaded"] else "No")
+            + _kv_html("Confidence threshold", f"{model_status['confidence_threshold']:.2f}")
+            + (_kv_html("Last error", model_status["error"]) if model_status["error"] else "")
+            + '<div class="sf-sub" style="margin-top:8px">The model is downloaded once and stored '
+            "locally in models/. After setup, inference works without internet.</div></div>",
+            unsafe_allow_html=True,
+        )
+        model_cols = st.columns([1.3, 1.3, 3])
+        with model_cols[0]:
+            if st.button("Download / Load Model", key="settings_download_model", width="stretch"):
+                with st.spinner("Checking model file (download needs internet once)..."):
+                    try:
+                        from detection.object_detection import (
+                            clear_detector_cache,
+                            ensure_model,
+                            get_detector,
+                        )
+
+                        target = ensure_model(db.get_model_path(), download=True)
+                        clear_detector_cache()
+                        new_detector = get_detector(
+                            target, db.get_float("confidence_threshold", 0.45)
+                        )
+                        new_detector.load()
+                        mgr.event_manager.detector = new_detector
+                        if new_detector.is_loaded:
+                            flash_message(
+                                "settings_message",
+                                f"AI model ready: {new_detector.model_name}", "success",
+                            )
+                        else:
+                            flash_message(
+                                "settings_message",
+                                f"Model found but could not load: {new_detector.error}", "error",
+                            )
+                    except Exception as exc:
+                        flash_message("settings_message", f"Model setup failed: {exc}", "error")
+                rerun_app()
+        with model_cols[1]:
+            if st.button("Reload Model", key="settings_reload_model", width="stretch"):
+                if detector.load():
+                    flash_message("settings_message", "Model reloaded from local file.", "success")
+                else:
+                    flash_message(
+                        "settings_message",
+                        f"Model could not load: {detector.error or 'unknown error'}", "error",
                     )
-                    new_detector.load()
-                    mgr.event_manager.detector = new_detector
-                    if new_detector.is_loaded:
-                        flash_message(
-                            "settings_message",
-                            f"AI model ready: {new_detector.model_name}", "success",
-                        )
-                    else:
-                        flash_message(
-                            "settings_message",
-                            f"Model found but could not load: {new_detector.error}", "error",
-                        )
-                except Exception as exc:
-                    flash_message("settings_message", f"Model setup failed: {exc}", "error")
-            rerun_app()
-    with model_cols[1]:
-        if st.button("Reload Model", key="settings_reload_model", width="stretch"):
-            if detector.load():
-                flash_message("settings_message", "Model reloaded from local file.", "success")
-            else:
-                flash_message(
-                    "settings_message",
-                    f"Model could not load: {detector.error or 'unknown error'}", "error",
-                )
-            rerun_app()
+                rerun_app()
 
     # ------------------------------------------------------- alert sounds
     section_title("Alert Sound Settings")
@@ -1798,7 +2694,7 @@ def page_settings() -> None:
                         "Volume is 0. Increase the volume to hear the preview.",
                         "warning",
                     )
-                elif mgr.event_manager.alert_system.preview_sound(key, alert_volume):
+                elif event_mgr.alert_system.preview_sound(key, alert_volume):
                     flash_message(
                         "settings_message",
                         f"Preview playing: {info['label']}.", "success",
@@ -1915,7 +2811,7 @@ def page_settings() -> None:
     ):
         try:
             removed = db.clear_events()
-            mgr.event_manager.decision_engine.reset_cooldown()
+            event_mgr.decision_engine.reset_cooldown()
             flash_message(
                 "settings_message",
                 f"Deleted {removed} detection record(s). Image files were kept.",
@@ -1932,6 +2828,10 @@ def page_settings() -> None:
 def main() -> None:
     ensure_directories()
     get_db()
+    if "ai_inference_mode" not in st.session_state:
+        st.session_state["ai_inference_mode"] = (
+            "colab" if is_colab_configured() else "default"
+        )
     page = render_sidebar()
     render_global_alert()
     if page == "Dashboard":

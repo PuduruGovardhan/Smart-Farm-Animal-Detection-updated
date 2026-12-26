@@ -8,7 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .classification import CATEGORY_COLORS_BGR, CATEGORY_OTHER, classify_label
+from .classification import CATEGORY_COLORS_BGR, CATEGORY_HUMAN, CATEGORY_OTHER, classify_label
 
 
 class ImageProcessingError(RuntimeError):
@@ -82,37 +82,113 @@ def save_frame(frame: np.ndarray, path: str | Path) -> Path:
         raise ImageProcessingError(f"Could not save image: {exc}") from exc
 
 
-def draw_detections(frame: np.ndarray, detections: list[dict[str, Any]]) -> np.ndarray:
-    """Return a copy of the frame with bounding boxes, labels and confidence."""
+def _extract_bbox_coords(bbox: Any) -> tuple[float, float, float, float] | None:
+    """Extract (x1, y1, x2, y2) from either a dict or a 4-element sequence."""
+    if isinstance(bbox, dict):
+        if not all(k in bbox for k in ("x1", "y1", "x2", "y2")):
+            return None
+        vals = (bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"])
+    elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        vals = bbox
+    else:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        return None
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def draw_detections(
+    frame: np.ndarray,
+    detections: list[dict[str, Any]],
+    source_width: int | float | None = None,
+    source_height: int | float | None = None,
+) -> np.ndarray:
+    """Return a copy of the frame with bounding boxes, class labels and confidence.
+
+    Supports both ``[x1, y1, x2, y2]`` sequences and ``{x1, y1, x2, y2}`` dicts.
+    Automatically scales coordinates when ``source_width``/``source_height`` (or
+    per-detection ``image_width``/``image_height``) differ from ``frame`` size.
+    """
     if not validate_frame(frame):
         return frame
     canvas = frame.copy()
     height, width = canvas.shape[:2]
     thickness = max(2, int(round(min(height, width) / 320)))
     font_scale = max(0.45, min(height, width) / 1100.0)
-    for det in detections:
-        bbox = det.get("bbox")
-        if not bbox or len(bbox) != 4:
+    default_src_w = _positive_float(source_width)
+    default_src_h = _positive_float(source_height)
+
+    for det in detections or []:
+        if not isinstance(det, dict):
             continue
-        x1, y1, x2, y2 = [int(v) for v in bbox]
-        x1, y1 = max(0, x1), max(0, y1)
-        x2, y2 = min(width - 1, x2), min(height - 1, y2)
-        category = det.get("category") or classify_label(det.get("class_name", ""))
+        coords = _extract_bbox_coords(det.get("bbox"))
+        if coords is None:
+            continue
+        x1, y1, x2, y2 = coords
+
+        src_w = _positive_float(det.get("image_width")) or default_src_w
+        src_h = _positive_float(det.get("image_height")) or default_src_h
+        if src_w and src_h and (int(round(src_w)) != width or int(round(src_h)) != height):
+            scale_x = width / src_w
+            scale_y = height / src_h
+            x1, x2 = x1 * scale_x, x2 * scale_x
+            y1, y2 = y1 * scale_y, y2 * scale_y
+
+        ix1 = max(0, min(width - 1, int(round(x1))))
+        iy1 = max(0, min(height - 1, int(round(y1))))
+        ix2 = max(0, min(width - 1, int(round(x2))))
+        iy2 = max(0, min(height - 1, int(round(y2))))
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+
+        raw_name = str(det.get("class_name") or det.get("animal") or "object").strip()
+        category = det.get("category") or classify_label(raw_name)
         color = CATEGORY_COLORS_BGR.get(category, CATEGORY_COLORS_BGR[CATEGORY_OTHER])
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
-        name = str(det.get("class_name", "object"))
-        conf = float(det.get("confidence", 0.0))
-        label = f"{name} {conf * 100:.0f}%"
+        cv2.rectangle(canvas, (ix1, iy1), (ix2, iy2), color, thickness)
+
+        if category == CATEGORY_HUMAN:
+            display_name = "Person"
+            text_color = (255, 255, 255)
+        else:
+            display_name = raw_name.replace("_", " ").title()
+            text_color = (20, 20, 20)
+
+        try:
+            conf = float(det.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            conf = 0.0
+        conf = max(0.0, min(1.0, conf))
+        label = f"{display_name} {conf * 100:.0f}%"
+
         (tw, th), baseline = cv2.getTextSize(
             label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness
         )
-        text_y = max(y1, th + 8)
+        pad_x = 4
+        box_h = th + baseline + 6
+        label_top = max(0, iy1 - box_h)
+        label_bottom = label_top + box_h
+        label_right = min(width - 1, ix1 + tw + pad_x * 2)
         cv2.rectangle(
-            canvas, (x1, text_y - th - 8), (x1 + tw + 8, text_y + baseline - 2), color, -1
+            canvas, (ix1, label_top), (label_right, label_bottom), color, -1
         )
+        text_y = min(height - 1, label_bottom - baseline - 3)
         cv2.putText(
-            canvas, label, (x1 + 4, text_y - 4), cv2.FONT_HERSHEY_SIMPLEX,
-            font_scale, (20, 20, 20), max(1, thickness - 1), cv2.LINE_AA,
+            canvas, label, (ix1 + pad_x, text_y), cv2.FONT_HERSHEY_SIMPLEX,
+            font_scale, text_color, max(1, thickness - 1), cv2.LINE_AA,
         )
     return canvas
 

@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -21,9 +21,11 @@ from detection.image_processing import (
     load_image,
     save_frame,
 )
-from detection.object_detection import ObjectDetector, get_detector
 from utils.config import BASE_DIR, ensure_directories, resolve_path, resolve_sound_name
 from .decision_engine import DecisionEngine
+
+if TYPE_CHECKING:
+    from detection.object_detection import ObjectDetector
 
 DEFAULT_SOURCE = "Laptop Webcam"
 
@@ -37,10 +39,18 @@ class EventManager:
         detector: ObjectDetector | None = None,
         alert_system: LocalAlertSystem | None = None,
         decision_engine: DecisionEngine | None = None,
+        load_detector: bool = True,
     ) -> None:
         ensure_directories()
         self.db = db or Database()
-        self.detector = detector or get_detector(self.db.get_model_path())
+        if detector is not None:
+            self.detector = detector
+        elif load_detector:
+            from detection.object_detection import get_detector
+
+            self.detector = get_detector(self.db.get_model_path())
+        else:
+            self.detector = None
         self.alert_system = alert_system or LocalAlertSystem()
         self.decision_engine = decision_engine or DecisionEngine(
             cooldown_seconds=self.db.get_float("cooldown_seconds", 10.0)
@@ -65,7 +75,9 @@ class EventManager:
     def refresh_model_path(self) -> None:
         """Reload the detector if the model path setting changed."""
         model_path = str(self.db.get_model_path().resolve())
-        if model_path != self._model_setting:
+        if model_path != self._model_setting or self.detector is None:
+            from detection.object_detection import get_detector
+
             self._model_setting = model_path
             self.detector = get_detector(
                 model_path, self.db.get_float("confidence_threshold", 0.45)
@@ -203,6 +215,111 @@ class EventManager:
             force_save=force_save, trigger_alert=trigger_alert,
         )
 
+    def process_external_detections(
+        self,
+        frame: np.ndarray,
+        detections: list[dict[str, Any]],
+        *,
+        source: str = "Google Colab Cloud AI",
+        inference_ms: float = 0.0,
+        cloud_count: int | None = None,
+        source_width: int | None = None,
+        source_height: int | None = None,
+        save_captured_image: bool = True,
+        force_save: bool = True,
+        trigger_alert: bool = True,
+    ) -> dict[str, Any]:
+        """Run decision, image save, DB insert and alert steps for external detections.
+
+        Used by cloud inference modes (e.g. Google Colab Flask API) so the app
+        reuses the exact existing persistence and alert pipeline without running
+        local PyTorch / YOLO inference.
+        """
+        self.last_error = None
+        if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+            return self._failure("No valid image frame to process.")
+
+        _threshold, _cooldown, sound = self._apply_settings()
+        det_dicts = list(detections or [])
+        decision = self.decision_engine.evaluate(det_dicts)
+        annotated = draw_detections(
+            frame,
+            det_dicts,
+            source_width=source_width,
+            source_height=source_height,
+        )
+        has_bboxes = any(bool(d.get("bbox")) for d in det_dicts if isinstance(d, dict))
+
+        result: dict[str, Any] = {
+            "success": True,
+            "error": None,
+            "annotated": annotated,
+            "original": frame,
+            "detections": det_dicts,
+            "decision": decision,
+            "inference_ms": round(float(inference_ms), 1),
+            "event_id": None,
+            "event": None,
+            "image_path": None,
+            "image_saved": False,
+            "suppressed": bool(decision.get("suppressed")),
+            "alert": None,
+            "sound_played": False,
+            "via_colab": True,
+            "cloud_count": int(cloud_count) if cloud_count is not None else len(det_dicts),
+            "image_width": source_width,
+            "image_height": source_height,
+            "has_bboxes": has_bboxes,
+        }
+
+        if decision.get("should_record"):
+            image_rel = None
+            should_save = force_save or (
+                save_captured_image and self.db.get_bool("auto_capture", True)
+            )
+            if should_save:
+                image_rel = self._save_image(frame, source)
+                result["image_path"] = image_rel
+                result["image_saved"] = image_rel is not None
+
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            event = {
+                "timestamp": timestamp,
+                "event_type": decision["event_type"],
+                "object_class": decision["object_class"],
+                "confidence": decision["confidence"],
+                "object_count": decision["object_count"],
+                "image_path": image_rel or "",
+                "source": source,
+                "detection_status": decision["detection_status"],
+                "human_count": decision["human_count"],
+                "animal_count": decision["animal_count"],
+                "other_count": decision["other_count"],
+            }
+            try:
+                event["event_id"] = self.db.insert_event(event)
+                result["event_id"] = event["event_id"]
+                result["event"] = event
+            except DatabaseError as exc:
+                result["success"] = False
+                result["error"] = str(exc)
+                self.last_error = str(exc)
+                return result
+
+            if trigger_alert and decision.get("is_intrusion"):
+                alert_result = self.alert_system.trigger(
+                    decision,
+                    sound_enabled=sound["enabled"],
+                    timestamp=timestamp,
+                    sound_name=sound["name"],
+                    volume=sound["volume"],
+                    muted=sound["muted"],
+                )
+                result["alert"] = alert_result["alert"]
+                result["sound_played"] = alert_result["sound_played"]
+
+        return result
+
     # --------------------------------------------------------------- helpers
     def _save_image(self, frame: np.ndarray, source: str) -> str | None:
         """Save the frame in the configured folder. Return a project-relative path."""
@@ -247,9 +364,21 @@ class EventManager:
         }
 
     def status(self) -> dict[str, Any]:
+        model_status = (
+            self.detector.status()
+            if self.detector is not None
+            else {
+                "loaded": False,
+                "model_name": "cloud-only",
+                "model_path": str(self.db.get_model_path()),
+                "model_exists": self.db.get_model_path().exists(),
+                "confidence_threshold": self.db.get_float("confidence_threshold", 0.45),
+                "error": None,
+            }
+        )
         return {
             "db_path": str(self.db.db_path),
-            "model": self.detector.status(),
+            "model": model_status,
             "cooldown_seconds": self.decision_engine.cooldown_seconds,
             "cooldown_remaining": round(self.decision_engine.cooldown_remaining(), 1),
             "inference_count": self._inference_count,
