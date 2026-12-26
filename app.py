@@ -6,6 +6,7 @@ PIR hardware (see hardware/esp32_controller.py).
 """
 from __future__ import annotations
 
+import base64
 from datetime import date, datetime
 import hashlib
 from html import escape as esc
@@ -495,6 +496,9 @@ def _run_colab_detection(
     *,
     filename: str,
     source: str,
+    connect_timeout: float | None = None,
+    read_timeout: float | None = None,
+    force_save: bool = True,
 ) -> dict[str, Any]:
     """Send image bytes to Google Colab Flask /detect and persist via EventManager.
 
@@ -505,7 +509,12 @@ def _run_colab_detection(
     except ImageProcessingError as exc:
         return {"success": False, "error": str(exc)}
 
-    client = ColabCloudClient()
+    client_kwargs: dict[str, Any] = {}
+    if connect_timeout is not None:
+        client_kwargs["connect_timeout"] = connect_timeout
+    if read_timeout is not None:
+        client_kwargs["read_timeout"] = read_timeout
+    client = ColabCloudClient(**client_kwargs)
     started = time.perf_counter()
     colab_res = client.detect_image_bytes(image_bytes, filename=filename)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -523,7 +532,7 @@ def _run_colab_detection(
         cloud_count=colab_res.get("count"),
         source_width=colab_res.get("image_width"),
         source_height=colab_res.get("image_height"),
-        force_save=True,
+        force_save=force_save,
         trigger_alert=True,
     )
 
@@ -1280,10 +1289,346 @@ def _page_live_monitoring_browser_camera(db: Database, *, use_colab: bool) -> No
         render_result_block(result)
 
 
+LIVE_AUTO_DEFAULT_INTERVAL_S = 2.5
+LIVE_AUTO_MAX_FRAME_BYTES = 5 * 1024 * 1024
+
+
+@st.cache_resource(show_spinner=False)
+def _get_auto_camera_component():
+    """Lazily declare the custom bidirectional browser-camera component."""
+    import streamlit.components.v1 as components
+
+    comp_dir = BASE_DIR / "components" / "auto_camera"
+    return components.declare_component("auto_browser_camera", path=str(comp_dir))
+
+
+def _decode_camera_data_url(
+    data_url: Any,
+    *,
+    max_bytes: int = LIVE_AUTO_MAX_FRAME_BYTES,
+) -> bytes | None:
+    """Safely decode a ``data:image/...;base64,...`` payload from the browser camera."""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
+        return None
+    if ";base64," not in data_url:
+        return None
+    _, b64_part = data_url.split(";base64,", 1)
+    if not b64_part:
+        return None
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except (ValueError, base64.binascii.Error):
+        return None
+    if not raw or len(raw) > max_bytes:
+        return None
+    return raw
+
+
+def _sanitize_overlay_detections(result: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract only safe box/label geometry for browser overlay rendering."""
+    if not result or not result.get("success"):
+        return []
+    src_w = result.get("image_width")
+    src_h = result.get("image_height")
+    overlay: list[dict[str, Any]] = []
+    for det in result.get("detections") or []:
+        if not isinstance(det, dict) or not det.get("bbox"):
+            continue
+        overlay.append(
+            {
+                "class_name": str(det.get("class_name") or ""),
+                "category": str(det.get("category") or "OTHER"),
+                "confidence": float(det.get("confidence", 0.0)),
+                "bbox": det.get("bbox"),
+                "image_width": det.get("image_width") or src_w,
+                "image_height": det.get("image_height") or src_h,
+            }
+        )
+    return overlay
+
+
+def _reset_auto_cam_state(*, bump_session: bool = False) -> None:
+    """Clear per-frame deduplication and pause counters for auto browser camera."""
+    st.session_state["auto_cam_last_processed_id"] = 0
+    st.session_state["auto_cam_last_ack_id"] = 0
+    st.session_state["auto_cam_last_photo_hash"] = ""
+    st.session_state["auto_cam_last_status_event_id"] = 0
+    st.session_state["auto_cam_error_count"] = 0
+    st.session_state["auto_cam_last_error"] = None
+    st.session_state["auto_cam_paused"] = False
+    if bump_session:
+        st.session_state["auto_cam_session_id"] = (
+            int(st.session_state.get("auto_cam_session_id", 0)) + 1
+        )
+
+
+def _page_live_monitoring_auto_browser(db: Database) -> None:
+    """Automatic repeated browser-camera detection for Streamlit Cloud + Colab AI."""
+    colab_ready = is_colab_configured()
+    running = bool(st.session_state.get("auto_cam_running", False))
+    paused = bool(st.session_state.get("auto_cam_paused", False))
+    cam_status = str(st.session_state.get("auto_cam_status", "stopped"))
+    cam_error = str(st.session_state.get("auto_cam_status_error", "") or "")
+    api_err_count = int(st.session_state.get("auto_cam_error_count", 0))
+    api_last_error = str(st.session_state.get("auto_cam_last_error", "") or "")
+    last_check = st.session_state.get("auto_cam_last_check") or "-"
+
+    page_header(
+        "Live Monitoring",
+        "Automatically stream frames from your browser camera to Google Colab Cloud AI.",
+        mode_badge_html()
+        + badge("Google Colab Cloud AI", "cyan")
+        + (badge("Auto detection active", "green") if running else badge("Stopped", "gray"))
+        + (badge("Cloud paused", "red") if running and paused else ""),
+    )
+
+    if not colab_ready:
+        st.warning(
+            "Google Colab Cloud AI is not configured yet. Add COLAB_API_URL and COLAB_API_KEY "
+            "to Streamlit secrets or environment variables before starting automatic detection."
+        )
+    else:
+        st.markdown(
+            '<div class="sf-mode-banner hardware"><b>AUTOMATIC BROWSER CAMERA MONITORING</b> '
+            "&nbsp;|&nbsp; After you grant camera permission, frames are captured automatically "
+            'every 2–3 seconds and sent sequentially to Colab <span class="sf-mono">/detect</span> '
+            "from the server. Your API key is never sent to the browser. OpenCV "
+            '<span class="sf-mono">VideoCapture</span> and local PyTorch are never used.</div>',
+            unsafe_allow_html=True,
+        )
+
+    show_flash_message("live_message")
+
+    if "auto_cam_interval" not in st.session_state:
+        st.session_state["auto_cam_interval"] = LIVE_AUTO_DEFAULT_INTERVAL_S
+    if "auto_cam_facing" not in st.session_state:
+        st.session_state["auto_cam_facing"] = "environment"
+
+    cfg_cols = st.columns([1.2, 1.3, 2.0], gap="medium")
+    with cfg_cols[0]:
+        interval_s = st.slider(
+            "Capture Interval (seconds)",
+            min_value=2.0,
+            max_value=10.0,
+            step=0.5,
+            key="auto_cam_interval",
+            help="Wait time between sequential frames sent to Google Colab Cloud AI.",
+        )
+    with cfg_cols[1]:
+        facing_mode = st.selectbox(
+            "Preferred Browser Camera",
+            ["environment", "user"],
+            format_func=lambda v: "Back camera (phone / rear)" if v == "environment" else "Front camera (laptop / selfie)",
+            key="auto_cam_facing",
+            help="Falls back automatically if the selected facing mode is unavailable.",
+        )
+    with cfg_cols[2]:
+        st.markdown(
+            '<div class="sf-sub" style="margin-top:24px">'
+            "Frames are processed <b>strictly one at a time</b> — the next frame waits until "
+            "the previous Colab request completes. Duplicates inside the cooldown period are "
+            "suppressed in Detection History.</div>",
+            unsafe_allow_html=True,
+        )
+
+    controls = st.columns([1.45, 1.45, 1.05, 1.05], gap="small")
+    with controls[0]:
+        start_clicked = st.button(
+            "Start Automatic Detection",
+            type="primary",
+            key="auto_cam_start",
+            disabled=running or not colab_ready,
+            width="stretch",
+        )
+    with controls[1]:
+        stop_clicked = st.button(
+            "Stop Automatic Detection",
+            key="auto_cam_stop",
+            disabled=not running,
+            width="stretch",
+        )
+    with controls[2]:
+        resume_clicked = st.button(
+            "Resume Cloud AI",
+            key="auto_cam_resume",
+            disabled=not (running and paused),
+            width="stretch",
+        )
+    with controls[3]:
+        clear_clicked = st.button(
+            "Clear Result",
+            key="auto_cam_clear",
+            width="stretch",
+        )
+
+    if start_clicked:
+        _reset_auto_cam_state(bump_session=True)
+        st.session_state["auto_cam_running"] = True
+        st.session_state["auto_cam_status"] = "requesting"
+        st.session_state["auto_cam_status_error"] = ""
+        flash_message(
+            "live_message",
+            "Automatic detection started. Allow camera permission in your browser if prompted.",
+            "info",
+        )
+        rerun_app()
+
+    if stop_clicked:
+        st.session_state["auto_cam_running"] = False
+        st.session_state["auto_cam_status"] = "stopped"
+        st.session_state["auto_cam_status_error"] = ""
+        _reset_auto_cam_state(bump_session=False)
+        flash_message("live_message", "Automatic detection stopped. Browser camera released.", "info")
+        rerun_app()
+
+    if resume_clicked:
+        st.session_state["auto_cam_paused"] = False
+        st.session_state["auto_cam_error_count"] = 0
+        st.session_state["auto_cam_last_error"] = None
+        flash_message("live_message", "Cloud AI detection resumed.", "info")
+        rerun_app()
+
+    if clear_clicked:
+        st.session_state.pop("live_result", None)
+        st.session_state["auto_cam_last_error"] = None
+        rerun_app()
+
+    cooldown_left = get_cloud_event_manager().decision_engine.cooldown_remaining()
+    cam_badge_color = {
+        "active": "green",
+        "requesting": "amber",
+        "error": "red",
+    }.get(cam_status, "gray")
+    st.markdown(
+        '<div class="sf-badge-row" style="margin: 4px 0 10px 0">'
+        + badge(f"Camera: {cam_status}", cam_badge_color)
+        + (badge("Colab paused", "red") if paused else (badge("Colab ready", "green") if colab_ready else badge("Secrets missing", "amber")))
+        + badge(f"Last check: {last_check}", "cyan")
+        + badge(f"Interval: {float(interval_s):.1f}s", "cyan")
+        + badge(f"Cooldown: {cooldown_left:.0f}s", "amber")
+        + (badge(f"API errors: {api_err_count}/{LIVE_CLOUD_MAX_API_ERRORS}", "red") if api_err_count else "")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if cam_error:
+        st.error(cam_error)
+    if paused and api_last_error:
+        st.error(
+            f"Cloud AI detection paused after API error(s): {api_last_error} "
+            "Click Resume Cloud AI or Stop/Start Automatic Detection to retry."
+        )
+    elif api_last_error:
+        st.warning(f"Latest Cloud AI error ({api_err_count}/{LIVE_CLOUD_MAX_API_ERRORS}): {api_last_error}")
+
+    last_result = st.session_state.get("live_result")
+    overlay_dets = _sanitize_overlay_detections(last_result) if running else []
+    session_id = int(st.session_state.get("auto_cam_session_id", 0))
+    last_ack_id = int(st.session_state.get("auto_cam_last_ack_id", 0))
+
+    left, right = st.columns([1.35, 1], gap="large")
+    payload = None
+    with left:
+        try:
+            auto_cam = _get_auto_camera_component()
+            payload = auto_cam(
+                active=running,
+                interval_ms=int(round(float(interval_s) * 1000)),
+                last_ack_id=last_ack_id,
+                jpeg_quality=0.78,
+                max_width=640,
+                facing_mode=facing_mode,
+                detections=overlay_dets,
+                key=f"live_auto_cam_{session_id}",
+                default=None,
+            )
+        except Exception as exc:
+            st.error(
+                f"Automatic browser camera component could not load: {exc}. "
+                "You can still capture single photos on AI Detection → Laptop Camera (Browser)."
+            )
+
+    # Process component messages (strictly sequential, deduplicated).
+    if isinstance(payload, dict):
+        msg_type = payload.get("type")
+        if msg_type == "status":
+            ev_id = int(payload.get("event_id", 0))
+            if ev_id > int(st.session_state.get("auto_cam_last_status_event_id", 0)):
+                st.session_state["auto_cam_last_status_event_id"] = ev_id
+                new_status = str(payload.get("status", "stopped"))
+                new_error = str(payload.get("error", "") or "")
+                st.session_state["auto_cam_status"] = new_status
+                st.session_state["auto_cam_status_error"] = new_error
+                if new_status == "error" and running:
+                    st.session_state["auto_cam_running"] = False
+                rerun_app()
+        elif msg_type == "frame" and running:
+            frame_id = int(payload.get("frame_id", 0))
+            last_proc_id = int(st.session_state.get("auto_cam_last_processed_id", 0))
+            if frame_id > last_proc_id:
+                st.session_state["auto_cam_last_processed_id"] = frame_id
+                jpeg_bytes = _decode_camera_data_url(payload.get("data_url"))
+                if not jpeg_bytes:
+                    st.session_state["auto_cam_last_ack_id"] = frame_id
+                    rerun_app()
+                photo_hash = hashlib.sha256(jpeg_bytes).hexdigest()
+                if (
+                    paused
+                    or not colab_ready
+                    or photo_hash == st.session_state.get("auto_cam_last_photo_hash")
+                ):
+                    st.session_state["auto_cam_last_ack_id"] = frame_id
+                    rerun_app()
+
+                st.session_state["auto_cam_last_photo_hash"] = photo_hash
+                with st.spinner("Analyzing live browser frame with Google Colab Cloud AI..."):
+                    result = _run_colab_detection(
+                        jpeg_bytes,
+                        filename=f"browser_auto_{frame_id}.jpg",
+                        source=LIVE_CLOUD_SOURCE,
+                        connect_timeout=LIVE_CLOUD_CONNECT_TIMEOUT_S,
+                        read_timeout=LIVE_CLOUD_READ_TIMEOUT_S,
+                        force_save=False,
+                    )
+                st.session_state["auto_cam_last_ack_id"] = frame_id
+                if result.get("success"):
+                    st.session_state["auto_cam_error_count"] = 0
+                    st.session_state["auto_cam_last_error"] = None
+                    st.session_state["auto_cam_last_check"] = datetime.now().strftime("%H:%M:%S")
+                    push_result(result, "live_result")
+                else:
+                    api_err_count += 1
+                    err_msg = str(result.get("error") or "Cloud detection failed.")
+                    st.session_state["auto_cam_error_count"] = api_err_count
+                    st.session_state["auto_cam_last_error"] = err_msg
+                    if _is_fatal_cloud_error(err_msg) or api_err_count >= LIVE_CLOUD_MAX_API_ERRORS:
+                        st.session_state["auto_cam_paused"] = True
+                        flash_message(
+                            "live_message",
+                            f"Cloud AI monitoring paused after {api_err_count} error(s): {err_msg}",
+                            "error",
+                        )
+                rerun_app()
+
+    with right:
+        if last_result and last_result.get("success"):
+            _render_live_cloud_detection_details(last_result)
+        else:
+            st.markdown(
+                '<div class="sf-empty">Waiting for the first automatic Google Colab Cloud AI '
+                "detection result...</div>",
+                unsafe_allow_html=True,
+            )
+
+    if last_result and last_result.get("success"):
+        section_title("Latest Captured Frame & Result")
+        render_result_block(last_result)
+
+
 def _page_live_monitoring_cloud(db: Database) -> None:
-    """Cloud AI Live Monitoring (browser camera on cloud; Windows webcam locally)."""
+    """Cloud AI Live Monitoring (automatic browser camera on cloud; Windows webcam locally)."""
     if _is_cloud_deployment():
-        _page_live_monitoring_browser_camera(db, use_colab=True)
+        _page_live_monitoring_auto_browser(db)
         return
     mgr = get_cloud_manager()
     monitoring = mgr.is_monitoring()

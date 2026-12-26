@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SFIDS Auto Browser Camera</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: #22352b;
+    }
+    .wrap {
+      border: 1px solid #dcebdf;
+      border-radius: 16px;
+      background: #ffffff;
+      padding: 12px;
+      box-shadow: 0 3px 10px rgba(34, 53, 43, 0.06);
+    }
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+      font-size: 0.82rem;
+    }
+    .pill {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border: 1px solid #d7e8da;
+      background: #f3f7f4;
+      color: #5e7a68;
+    }
+    .pill.active { background: #eaf6ee; border-color: #a7d8b6; color: #2c7a45; }
+    .pill.warn   { background: #fdf6e3; border-color: #f1d69a; color: #9c6b12; }
+    .pill.error  { background: #fdeeee; border-color: #f0b3b3; color: #b33a3a; }
+    .meta { color: #5e7a68; font-size: 0.78rem; }
+    .stage {
+      position: relative;
+      width: 100%;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #102018;
+      min-height: 220px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video {
+      width: 100%;
+      height: auto;
+      display: block;
+      max-height: 480px;
+      object-fit: contain;
+    }
+    canvas.overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .placeholder {
+      padding: 40px 20px;
+      text-align: center;
+      color: #c8ded0;
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+    .error-box {
+      margin-top: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: #fdeeee;
+      border: 1px solid #f0b3b3;
+      color: #8f2a2a;
+      font-size: 0.82rem;
+      display: none;
+    }
+    canvas.capture { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="status-bar">
+      <span id="statusPill" class="pill">Camera stopped</span>
+      <span id="metaText" class="meta">Click Start Automatic Detection to begin.</span>
+    </div>
+    <div class="stage" id="stage">
+      <div id="placeholder" class="placeholder">
+        Browser camera is stopped.<br />
+        Click <b>Start Automatic Detection</b> to grant permission and stream frames.
+      </div>
+      <video id="video" autoplay playsinline muted style="display:none;"></video>
+      <canvas id="overlay" class="overlay"></canvas>
+    </div>
+    <div id="errorBox" class="error-box"></div>
+    <canvas id="capture" class="capture"></canvas>
+  </div>
+
+  <script>
+    (function () {
+      const video = document.getElementById("video");
+      const overlay = document.getElementById("overlay");
+      const captureCanvas = document.getElementById("capture");
+      const placeholder = document.getElementById("placeholder");
+      const statusPill = document.getElementById("statusPill");
+      const metaText = document.getElementById("metaText");
+      const errorBox = document.getElementById("errorBox");
+
+      let stream = null;
+      let timerId = null;
+      let active = false;
+      let starting = false;
+      let intervalMs = 2500;
+      let jpegQuality = 0.78;
+      let maxWidth = 640;
+      let facingMode = "environment";
+      let detections = [];
+
+      let nextFrameId = 0;
+      let inFlight = false;
+      let inFlightFrameId = 0;
+      let lastSentAt = 0;
+      let lastStatusSent = "";
+      let errorSeq = 0;
+
+      const WATCHDOG_MS = 35000;
+
+      function postToStreamlit(type, payload) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true, type: type }, payload || {}),
+          "*"
+        );
+      }
+
+      function setFrameHeight() {
+        const h = Math.ceil(document.body.scrollHeight + 4);
+        postToStreamlit("streamlit:setFrameHeight", { height: Math.max(h, 280) });
+      }
+
+      function setUIStatus(label, cls, meta) {
+        statusPill.textContent = label;
+        statusPill.className = "pill" + (cls ? " " + cls : "");
+        if (meta !== undefined) {
+          metaText.textContent = meta;
+        }
+      }
+
+      function showError(msg) {
+        if (msg) {
+          errorBox.textContent = msg;
+          errorBox.style.display = "block";
+        } else {
+          errorBox.textContent = "";
+          errorBox.style.display = "none";
+        }
+        setFrameHeight();
+      }
+
+      function emitStatus(status, errMsg) {
+        const key = status + "|" + (errMsg || "");
+        if (key === lastStatusSent) return;
+        lastStatusSent = key;
+        postToStreamlit("streamlit:setComponentValue", {
+          dataType: "json",
+          value: {
+            type: "status",
+            status: status,
+            error: errMsg || "",
+            event_id: ++errorSeq
+          }
+        });
+      }
+
+      function clearOverlay() {
+        const ctx = overlay.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, overlay.width, overlay.height);
+        }
+      }
+
+      function drawOverlay() {
+        const vw = video.clientWidth || 0;
+        const vh = video.clientHeight || 0;
+        if (!active || vw <= 0 || vh <= 0) {
+          clearOverlay();
+          return;
+        }
+        if (overlay.width !== vw || overlay.height !== vh) {
+          overlay.width = vw;
+          overlay.height = vh;
+        }
+        const ctx = overlay.getContext("2d");
+        ctx.clearRect(0, 0, vw, vh);
+        if (!Array.isArray(detections) || detections.length === 0) return;
+
+        for (const det of detections) {
+          if (!det || !det.bbox) continue;
+          const b = det.bbox;
+          const x1 = Number(b.x1), y1 = Number(b.y1), x2 = Number(b.x2), y2 = Number(b.y2);
+          if (![x1, y1, x2, y2].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
+
+          const srcW = Number(det.image_width) || video.videoWidth || vw;
+          const srcH = Number(det.image_height) || video.videoHeight || vh;
+          const sx = vw / srcW;
+          const sy = vh / srcH;
+
+          const rx = Math.max(0, x1 * sx);
+          const ry = Math.max(0, y1 * sy);
+          const rw = Math.max(1, (x2 - x1) * sx);
+          const rh = Math.max(1, (y2 - y1) * sy);
+
+          const isHuman = String(det.category || "").toUpperCase() === "HUMAN";
+          const color = isHuman ? "#f92672" : (String(det.category || "").toUpperCase() === "ANIMAL" ? "#3a9b5c" : "#2e8fa8");
+          const rawName = isHuman ? "Person" : String(det.class_name || "object").replace(/_/g, " ");
+          const labelName = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+          const conf = Math.round(Math.max(0, Math.min(1, Number(det.confidence || 0))) * 100);
+          const label = labelName + " " + conf + "%";
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 3;
+          ctx.strokeRect(rx, ry, rw, rh);
+
+          ctx.font = "bold 13px 'Segoe UI', system-ui, sans-serif";
+          const tw = ctx.measureText(label).width;
+          const bh = 20;
+          const ly = Math.max(0, ry - bh);
+          ctx.fillStyle = color;
+          ctx.fillRect(rx, ly, Math.min(vw - rx, tw + 10), bh);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(label, rx + 5, ly + 14);
+        }
+      }
+
+      function stopCamera(emitStopped) {
+        if (timerId !== null) {
+          clearInterval(timerId);
+          timerId = null;
+        }
+        if (stream) {
+          try {
+            stream.getTracks().forEach(function (t) { t.stop(); });
+          } catch (e) {}
+          stream = null;
+        }
+        video.srcObject = null;
+        video.style.display = "none";
+        placeholder.style.display = "block";
+        placeholder.innerHTML = "Browser camera is stopped.<br />Click <b>Start Automatic Detection</b> to grant permission and stream frames.";
+        clearOverlay();
+        inFlight = false;
+        starting = false;
+        setUIStatus("Camera stopped", "", "Camera released.");
+        showError("");
+        if (emitStopped) {
+          emitStatus("stopped", "");
+        }
+        setFrameHeight();
+      }
+
+      function formatMediaError(err) {
+        const name = (err && err.name) || "";
+        if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+          return "Camera permission was denied. Allow camera access in your browser settings and try again.";
+        }
+        if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+          return "No camera device was found on this browser/device.";
+        }
+        if (name === "NotReadableError" || name === "TrackStartError") {
+          return "Camera is already in use by another application or tab.";
+        }
+        if (name === "SecurityError") {
+          return "Browser blocked camera access. Make sure the app is opened over HTTPS or localhost.";
+        }
+        return "Could not start browser camera: " + ((err && err.message) || name || "unknown error");
+      }
+
+      async function startCamera() {
+        if (stream || starting) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          const msg = "This browser does not support camera streaming (getUserMedia).";
+          setUIStatus("Unsupported", "error", msg);
+          showError(msg);
+          emitStatus("error", msg);
+          return;
+        }
+
+        starting = true;
+        showError("");
+        setUIStatus("Requesting permission", "warn", "Allow camera access when prompted...");
+        placeholder.textContent = "Waiting for browser camera permission...";
+        emitStatus("requesting", "");
+
+        try {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: facingMode }, width: { ideal: 640 }, height: { ideal: 480 } },
+              audio: false
+            });
+          } catch (firstErr) {
+            if (firstErr && (firstErr.name === "OverconstrainedError" || firstErr.name === "NotFoundError")) {
+              stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+            } else {
+              throw firstErr;
+            }
+          }
+
+          if (!active) {
+            stopCamera(true);
+            return;
+          }
+
+          video.srcObject = stream;
+          await video.play();
+          placeholder.style.display = "none";
+          video.style.display = "block";
+          starting = false;
+          setUIStatus("Camera active", "active", "Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s");
+          emitStatus("active", "");
+          lastSentAt = 0; // Allow first frame right after stream is ready.
+          setFrameHeight();
+
+          if (timerId !== null) clearInterval(timerId);
+          timerId = setInterval(schedulerTick, 250);
+        } catch (err) {
+          starting = false;
+          const msg = formatMediaError(err);
+          placeholder.textContent = "Camera could not be started.";
+          setUIStatus("Camera error", "error", "Permission or device issue");
+          showError(msg);
+          emitStatus("error", msg);
+        }
+      }
+
+      function schedulerTick() {
+        if (!active || !stream || video.readyState < 2 || video.videoWidth <= 0) {
+          return;
+        }
+        drawOverlay();
+
+        const now = Date.now();
+        if (inFlight) {
+          if (now - lastSentAt > WATCHDOG_MS) {
+            inFlight = false;
+            setUIStatus("Camera active", "warn", "Previous response timed out; capturing next frame...");
+          } else {
+            return; // Strictly sequential: skip frames while Colab request is in flight.
+          }
+        }
+
+        if (now - lastSentAt < intervalMs) {
+          return;
+        }
+
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const scale = vw > maxWidth ? (maxWidth / vw) : 1.0;
+        const cw = Math.max(1, Math.round(vw * scale));
+        const ch = Math.max(1, Math.round(vh * scale));
+        captureCanvas.width = cw;
+        captureCanvas.height = ch;
+
+        const ctx = captureCanvas.getContext("2d");
+        ctx.drawImage(video, 0, 0, cw, ch);
+        const dataUrl = captureCanvas.toDataURL("image/jpeg", jpegQuality);
+
+        nextFrameId += 1;
+        inFlightFrameId = nextFrameId;
+        inFlight = true;
+        lastSentAt = now;
+
+        setUIStatus("Analyzing frame", "warn", "Sent frame #" + nextFrameId + " to Cloud AI...");
+        postToStreamlit("streamlit:setComponentValue", {
+          dataType: "json",
+          value: {
+            type: "frame",
+            frame_id: nextFrameId,
+            width: cw,
+            height: ch,
+            captured_at: new Date().toISOString(),
+            data_url: dataUrl
+          }
+        });
+      }
+
+      window.addEventListener("message", function (event) {
+        const data = event.data;
+        if (!data || data.type !== "streamlit:render") return;
+        const args = data.args || {};
+
+        const wantActive = Boolean(args.active);
+        intervalMs = Math.max(1500, Math.min(15000, Number(args.interval_ms) || 2500));
+        jpegQuality = Math.max(0.4, Math.min(0.95, Number(args.jpeg_quality) || 0.78));
+        maxWidth = Math.max(320, Math.min(1280, Number(args.max_width) || 640));
+        facingMode = String(args.facing_mode || "environment");
+        detections = Array.isArray(args.detections) ? args.detections : [];
+
+        const lastAckId = Number(args.last_ack_id) || 0;
+        if (inFlight && lastAckId >= inFlightFrameId) {
+          inFlight = false;
+          if (wantActive && stream) {
+            setUIStatus("Camera active", "active", "Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s");
+          }
+        }
+
+        if (wantActive && !active) {
+          active = true;
+          startCamera();
+        } else if (!wantActive && (active || stream || starting)) {
+          active = false;
+          stopCamera(true);
+        } else if (wantActive && stream) {
+          drawOverlay();
+          if (!inFlight) {
+            setUIStatus("Camera active", "active", "Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s");
+          }
+        }
+        setFrameHeight();
+      });
+
+      window.addEventListener("resize", function () {
+        drawOverlay();
+        setFrameHeight();
+      });
+      window.addEventListener("beforeunload", function () { stopCamera(false); });
+      window.addEventListener("pagehide", function () { stopCamera(false); });
+
+      postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+      setFrameHeight();
+    })();
+  </script>
+</body>
+</html>
