@@ -9,7 +9,9 @@ from __future__ import annotations
 from datetime import date, datetime
 import hashlib
 from html import escape as esc
+import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -631,6 +633,27 @@ def _render_colab_summary(result: dict[str, Any]) -> None:
     )
 
 
+def _is_cloud_deployment() -> bool:
+    """Return True on Streamlit Cloud or headless Linux servers without webcams.
+
+    Prevents calling OpenCV ``cv2.VideoCapture()`` on remote cloud servers.
+    Local Windows desktops always return False so Lenovo Smart Connect and
+    built-in laptop webcams keep working normally.
+    """
+    if os.getenv("STREAMLIT_SHARING_MODE") or os.getenv("IS_STREAMLIT_CLOUD"):
+        return True
+    if str(Path(__file__).resolve()).startswith("/mount/src/"):
+        return True
+    if os.getenv("HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if sys.platform != "win32":
+        try:
+            return not any(Path("/dev").glob("video*"))
+        except OSError:
+            return True
+    return False
+
+
 def _effective_cloud_mode() -> bool:
     """Return True when Cloud AI is active (explicitly selected or auto-defaulted)."""
     mode = st.session_state.get("ai_inference_mode")
@@ -894,10 +917,10 @@ def _show_stored_image(image_path: str, caption: str) -> None:
 # ---------------------------------------------------------------------------
 @st.fragment(run_every=0.4)
 def live_camera_view() -> None:
-    if _effective_cloud_mode():
+    if _effective_cloud_mode() or _is_cloud_deployment():
         st.info(
-            "Google Colab Cloud AI mode is active. Use the Laptop Browser Camera on the "
-            "**AI Detection** page for cloud inference."
+            "Server-side OpenCV webcam access is disabled in this environment. "
+            "Use the browser camera input instead."
         )
         return
     mgr = get_manager()
@@ -1106,8 +1129,162 @@ def live_cloud_camera_view() -> None:
             )
 
 
+def _page_live_monitoring_browser_camera(db: Database, *, use_colab: bool) -> None:
+    """Browser-based Live Monitoring using st.camera_input() (zero cv2.VideoCapture)."""
+    colab_ready = is_colab_configured() if use_colab else False
+    header_badges = mode_badge_html() + badge("Browser Camera", "cyan")
+    if use_colab:
+        header_badges += badge("Google Colab Cloud AI", "cyan") + (
+            badge("API configured", "green") if colab_ready else badge("Secrets missing", "amber")
+        )
+
+    page_header(
+        "Live Monitoring",
+        "Capture frames from your browser camera for detection — no server-side OpenCV webcam is accessed.",
+        header_badges,
+    )
+
+    if use_colab and not colab_ready:
+        st.warning(
+            "Google Colab Cloud AI is not configured yet. Add COLAB_API_URL and COLAB_API_KEY "
+            "to Streamlit secrets or environment variables before analyzing captures."
+        )
+    else:
+        mode_note = (
+            "Each captured photo is sent automatically to your Google Colab "
+            '<span class="sf-mono">/detect</span> endpoint using your secret API key '
+            "(once per capture, without re-sending on reruns). Bounding boxes, confidence "
+            "scores, Person vs. animal labels, alerts and history are all preserved. "
+            "Local PyTorch / YOLO is never initialized."
+            if use_colab
+            else "Capture a photo from your browser camera and click <b>Analyze Camera Photo</b> "
+            "to run local AI detection."
+        )
+        st.markdown(
+            f'<div class="sf-mode-banner hardware"><b>BROWSER CAMERA MODE</b> &nbsp;|&nbsp; '
+            f"{mode_note}</div>",
+            unsafe_allow_html=True,
+        )
+
+    show_flash_message("live_message")
+
+    camera_photo = None
+    try:
+        camera_photo = st.camera_input(
+            "Take a photo with your browser camera",
+            key="live_browser_camera_input",
+        )
+    except Exception as exc:
+        st.error(
+            f"Browser camera is unavailable: {exc}. "
+            "Allow camera permissions in your browser or use AI Detection → Upload Image."
+        )
+
+    photo_bytes: bytes = b""
+    photo_hash = ""
+    camera_ready = False
+    if camera_photo is not None:
+        try:
+            photo_bytes = camera_photo.getvalue()
+            if not photo_bytes:
+                st.warning("The captured photo is empty. Please take another photo.")
+            else:
+                preview_frame = load_image_from_bytes(photo_bytes)
+                show_image(
+                    bgr_to_rgb(preview_frame),
+                    caption="Captured browser camera photo (ready to analyze)",
+                )
+                photo_hash = hashlib.sha256(photo_bytes).hexdigest()
+                camera_ready = True
+        except ImageProcessingError as exc:
+            st.warning(f"Could not read the captured camera photo: {exc}")
+        except Exception as exc:
+            st.warning(f"Could not load the captured camera photo: {exc}")
+    else:
+        st.session_state.pop("live_browser_last_photo_hash", None)
+        st.info(
+            "Allow browser camera access when prompted and click **Take Photo**. "
+            "On Streamlit Cloud, your browser accesses your webcam securely without OpenCV."
+        )
+
+    controls = st.columns([1.3, 1, 2.7], gap="small")
+    with controls[0]:
+        btn_label = "Re-analyze with Colab" if use_colab else "Analyze Camera Photo"
+        analyze_clicked = st.button(
+            btn_label,
+            type="primary",
+            key="live_browser_analyze",
+            disabled=not camera_ready or (use_colab and not colab_ready),
+            width="stretch",
+        )
+    with controls[1]:
+        clear_clicked = st.button(
+            "Clear Result",
+            key="live_browser_clear",
+            width="stretch",
+        )
+
+    if clear_clicked:
+        st.session_state.pop("live_result", None)
+        st.session_state.pop("live_message", None)
+        rerun_app()
+
+    auto_send = (
+        use_colab
+        and colab_ready
+        and camera_ready
+        and st.session_state.get("live_browser_last_photo_hash") != photo_hash
+    )
+    if analyze_clicked or auto_send:
+        if not photo_bytes:
+            flash_message(
+                "live_message",
+                "No camera photo to analyze. Please capture a photo first.",
+                "warning",
+            )
+            rerun_app()
+        if use_colab:
+            st.session_state["live_browser_last_photo_hash"] = photo_hash
+            with st.spinner("Sending browser camera photo to Google Colab Cloud AI..."):
+                result = _run_colab_detection(
+                    photo_bytes,
+                    filename=getattr(camera_photo, "name", None) or "browser_live.jpg",
+                    source=LIVE_CLOUD_SOURCE,
+                )
+        else:
+            mgr = get_manager()
+            with st.spinner("Running local AI detection on browser camera photo..."):
+                result = mgr.event_manager.process_image_bytes(
+                    photo_bytes,
+                    source="Laptop Browser Camera",
+                    force_save=True,
+                    trigger_alert=True,
+                )
+        if result.get("success"):
+            push_result(result, "live_result")
+            flash_message("live_message", "Browser camera analysis complete.", "success")
+        else:
+            st.session_state.pop("live_result", None)
+            flash_message(
+                "live_message",
+                result.get("error") or "Browser camera analysis failed.",
+                "error",
+            )
+        rerun_app()
+
+    result = st.session_state.get("live_result")
+    if result:
+        section_title("Last Detection Result")
+        if result.get("via_colab"):
+            _render_colab_summary(result)
+        render_result_block(result)
+
+
 def _page_live_monitoring_cloud(db: Database) -> None:
-    """Cloud AI Live Monitoring using a Windows webcam (e.g. Lenovo Smart Connect)."""
+    """Cloud AI Live Monitoring (browser camera on cloud; Windows webcam locally)."""
+    if _is_cloud_deployment():
+        _page_live_monitoring_browser_camera(db, use_colab=True)
+        return
     mgr = get_cloud_manager()
     monitoring = mgr.is_monitoring()
     colab_ready = is_colab_configured()
@@ -1327,6 +1504,9 @@ def page_live_monitoring() -> None:
     db = get_db()
     if _effective_cloud_mode():
         _page_live_monitoring_cloud(db)
+        return
+    if _is_cloud_deployment():
+        _page_live_monitoring_browser_camera(db, use_colab=False)
         return
     mgr = get_manager()
     monitoring = mgr.is_monitoring()
@@ -1977,6 +2157,14 @@ def page_hardware_simulation() -> None:
         capture_clicked = st.button("Capture Image", key="sim_capture", width="stretch")
 
     if start_clicked:
+        if _is_cloud_deployment():
+            flash_message(
+                "sim_message",
+                "Server-side OpenCV webcams are unavailable on Streamlit Cloud. "
+                "Use Live Monitoring or AI Detection (Browser Camera), or Manual Image Upload below.",
+                "info",
+            )
+            rerun_app()
         ok, message = mgr.start_monitoring()
         flash_message("sim_message", message, "success" if ok else "error")
         rerun_app()
@@ -1985,11 +2173,11 @@ def page_hardware_simulation() -> None:
         flash_message("sim_message", "Monitoring stopped. Camera released.", "info")
         rerun_app()
     if motion_clicked:
-        if cloud_mode:
+        if cloud_mode or _is_cloud_deployment():
             flash_message(
                 "sim_message",
-                "Local YOLO inference is disabled in Google Colab Cloud AI mode. "
-                "Use Manual Image Upload below or AI Detection (Browser Camera).",
+                "Server-side camera capture is disabled in this mode/environment. "
+                "Use Manual Image Upload below or Live Monitoring / AI Detection (Browser Camera).",
                 "info",
             )
             rerun_app()
@@ -2004,11 +2192,11 @@ def page_hardware_simulation() -> None:
         flash_message("sim_message", "Simulated PIR set to no motion.", "info")
         rerun_app()
     if capture_clicked:
-        if cloud_mode:
+        if cloud_mode or _is_cloud_deployment():
             flash_message(
                 "sim_message",
-                "Local YOLO inference is disabled in Google Colab Cloud AI mode. "
-                "Use Manual Image Upload below or AI Detection (Browser Camera).",
+                "Server-side camera capture is disabled in this mode/environment. "
+                "Use Manual Image Upload below or Live Monitoring / AI Detection (Browser Camera).",
                 "info",
             )
             rerun_app()
@@ -2038,8 +2226,16 @@ def page_hardware_simulation() -> None:
         )
     with cam_cols[1]:
         if st.button("Connect Camera", key="sim_cam_connect", width="stretch"):
-            ok, message = mgr.connect_camera()
-            flash_message("sim_message", message, "success" if ok else "error")
+            if _is_cloud_deployment():
+                flash_message(
+                    "sim_message",
+                    "Server-side OpenCV webcams are unavailable on Streamlit Cloud. "
+                    "Use Browser Camera on Live Monitoring / AI Detection instead.",
+                    "info",
+                )
+            else:
+                ok, message = mgr.connect_camera()
+                flash_message("sim_message", message, "success" if ok else "error")
             rerun_app()
     with cam_cols[2]:
         if st.button("Disconnect Camera", key="sim_cam_disconnect", width="stretch"):
@@ -2524,7 +2720,12 @@ def page_settings() -> None:
             db.set_setting("simulation_mode", str(bool(simulation_mode)).lower())
             event_mgr.decision_engine.set_cooldown(float(cooldown))
             # Reconnect the camera if the device index changed while connected.
-            if mgr is not None and mgr.camera is not None and mgr.camera.device_index != int(camera_index):
+            if (
+                not _is_cloud_deployment()
+                and mgr is not None
+                and mgr.camera is not None
+                and mgr.camera.device_index != int(camera_index)
+            ):
                 was_monitoring = mgr.is_monitoring()
                 mgr.stop_monitoring()
                 if was_monitoring:
