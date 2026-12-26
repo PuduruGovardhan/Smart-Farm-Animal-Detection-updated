@@ -132,8 +132,10 @@
       let inFlight = false;
       let inFlightFrameId = 0;
       let lastSentAt = 0;
+      let lastAckSeen = 0;
       let lastStatusSent = "";
       let errorSeq = 0;
+      let captureCount = 0;
 
       const WATCHDOG_MS = 35000;
 
@@ -166,6 +168,23 @@
           errorBox.style.display = "none";
         }
         setFrameHeight();
+      }
+
+      function syncCountersFromArgs(args) {
+        const lastAckId = Math.max(0, Number(args.last_ack_id) || 0);
+        const lastStatusId = Math.max(0, Number(args.last_status_event_id) || 0);
+        if (lastAckId > nextFrameId) {
+          nextFrameId = lastAckId;
+        }
+        if (lastStatusId > errorSeq) {
+          errorSeq = lastStatusId;
+        }
+        if (lastAckId > lastAckSeen) {
+          lastAckSeen = lastAckId;
+        }
+        if (inFlight && lastAckId >= inFlightFrameId) {
+          inFlight = false;
+        }
       }
 
       function emitStatus(status, errMsg) {
@@ -375,10 +394,11 @@
         ctx.drawImage(video, 0, 0, cw, ch);
         const dataUrl = captureCanvas.toDataURL("image/jpeg", jpegQuality);
 
-        nextFrameId += 1;
+        nextFrameId = Math.max(nextFrameId, lastAckSeen) + 1;
         inFlightFrameId = nextFrameId;
         inFlight = true;
         lastSentAt = now;
+        captureCount += 1;
 
         setUIStatus("Analyzing frame", "warn", "Sent frame #" + nextFrameId + " to Cloud AI...");
         postToStreamlit("streamlit:setComponentValue", {
@@ -399,6 +419,10 @@
         if (!data || data.type !== "streamlit:render") return;
         const args = data.args || {};
 
+        if (typeof args.current_status === "string" && args.current_status && !lastStatusSent) {
+          lastStatusSent = args.current_status + "|" + (args.current_status_error || "");
+        }
+
         const wantActive = Boolean(args.active);
         intervalMs = Math.max(1500, Math.min(15000, Number(args.interval_ms) || 2500));
         jpegQuality = Math.max(0.4, Math.min(0.95, Number(args.jpeg_quality) || 0.78));
@@ -406,12 +430,14 @@
         facingMode = String(args.facing_mode || "environment");
         detections = Array.isArray(args.detections) ? args.detections : [];
 
-        const lastAckId = Number(args.last_ack_id) || 0;
-        if (inFlight && lastAckId >= inFlightFrameId) {
-          inFlight = false;
-          if (wantActive && stream) {
-            setUIStatus("Camera active", "active", "Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s");
-          }
+        const wasInFlight = inFlight;
+        syncCountersFromArgs(args);
+        if (wasInFlight && !inFlight && wantActive && stream) {
+          setUIStatus(
+            "Camera active",
+            "active",
+            "Processed #" + lastAckSeen + " · Next capture in " + (intervalMs / 1000).toFixed(1) + "s"
+          );
         }
 
         if (wantActive && !active) {
@@ -422,8 +448,14 @@
           stopCamera(true);
         } else if (wantActive && stream) {
           drawOverlay();
-          if (!inFlight) {
-            setUIStatus("Camera active", "active", "Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s");
+          if (!inFlight && !wasInFlight) {
+            setUIStatus(
+              "Camera active",
+              "active",
+              lastAckSeen > 0
+                ? ("Processed #" + lastAckSeen + " · Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s")
+                : ("Auto-capturing every " + (intervalMs / 1000).toFixed(1) + "s")
+            );
           }
         }
         setFrameHeight();

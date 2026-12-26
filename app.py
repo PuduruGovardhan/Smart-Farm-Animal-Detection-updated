@@ -1356,10 +1356,168 @@ def _reset_auto_cam_state(*, bump_session: bool = False) -> None:
     st.session_state["auto_cam_error_count"] = 0
     st.session_state["auto_cam_last_error"] = None
     st.session_state["auto_cam_paused"] = False
+    st.session_state["auto_cam_capture_count"] = 0
+    st.session_state["auto_cam_processed_count"] = 0
+    st.session_state["auto_cam_skipped_count"] = 0
+    st.session_state["auto_cam_last_success_summary"] = "-"
+    st.session_state["auto_cam_proc_state"] = "idle"
     if bump_session:
         st.session_state["auto_cam_session_id"] = (
             int(st.session_state.get("auto_cam_session_id", 0)) + 1
         )
+
+
+def _format_result_summary(result: dict[str, Any]) -> str:
+    """Build a short human-readable summary for the latest successful cloud detection."""
+    detections = result.get("detections") or []
+    if not detections:
+        return "0 detections"
+    parts = [
+        f"{_format_detection_label(d)} ({float(d.get('confidence', 0.0)) * 100:.0f}%)"
+        for d in detections[:4]
+    ]
+    extra = len(detections) - len(parts)
+    if extra > 0:
+        parts.append(f"+{extra} more")
+    return ", ".join(parts)
+
+
+def _process_auto_camera_payload(
+    payload: Any,
+    state: Any,
+    *,
+    running: bool,
+    colab_ready: bool,
+    detect_fn: Any | None = None,
+    now_str: str | None = None,
+) -> dict[str, Any]:
+    """Process one bidirectional browser-camera payload safely and deterministically.
+
+    Guarantees:
+    * Every newly captured ``frame_id`` is acknowledged in ``auto_cam_last_ack_id``
+      AFTER processing finishes (including zero detections, recoverable API errors,
+      paused/invalid frames, and unexpected exceptions).
+    * Duplicate ``frame_id``s are ignored without re-calling Colab.
+    * Identical SHA-256 frames are skipped only against the last *successful* frame,
+      so a transient API error allows the next frame to retry cleanly.
+    """
+    outcome: dict[str, Any] = {
+        "needs_rerun": False,
+        "action": "none",
+        "pause_message": None,
+        "result": None,
+    }
+    if not isinstance(payload, dict):
+        return outcome
+
+    msg_type = payload.get("type")
+    if msg_type == "status":
+        try:
+            ev_id = int(payload.get("event_id", 0))
+        except (TypeError, ValueError):
+            return outcome
+        last_ev_id = int(state.get("auto_cam_last_status_event_id", 0))
+        if ev_id > last_ev_id:
+            state["auto_cam_last_status_event_id"] = ev_id
+            new_status = str(payload.get("status", "stopped"))
+            new_error = str(payload.get("error", "") or "")
+            state["auto_cam_status"] = new_status
+            state["auto_cam_status_error"] = new_error
+            if new_status == "error" and running:
+                state["auto_cam_running"] = False
+                state["auto_cam_proc_state"] = "error"
+            elif new_status == "stopped":
+                state["auto_cam_proc_state"] = "idle"
+            outcome["needs_rerun"] = True
+            outcome["action"] = "status"
+        return outcome
+
+    if msg_type != "frame" or not running:
+        return outcome
+
+    try:
+        frame_id = int(payload.get("frame_id", 0))
+    except (TypeError, ValueError):
+        return outcome
+    if frame_id <= 0:
+        return outcome
+
+    last_proc_id = int(state.get("auto_cam_last_processed_id", 0))
+    if frame_id <= last_proc_id:
+        return outcome
+
+    state["auto_cam_last_processed_id"] = frame_id
+    state["auto_cam_capture_count"] = int(state.get("auto_cam_capture_count", 0)) + 1
+    paused = bool(state.get("auto_cam_paused", False))
+    runner = detect_fn or _run_colab_detection
+
+    try:
+        jpeg_bytes = _decode_camera_data_url(payload.get("data_url"))
+        if not jpeg_bytes:
+            state["auto_cam_skipped_count"] = int(state.get("auto_cam_skipped_count", 0)) + 1
+            state["auto_cam_proc_state"] = "waiting"
+            outcome["action"] = "skipped_invalid"
+            return outcome
+
+        photo_hash = hashlib.sha256(jpeg_bytes).hexdigest()
+        if paused or not colab_ready:
+            state["auto_cam_skipped_count"] = int(state.get("auto_cam_skipped_count", 0)) + 1
+            state["auto_cam_proc_state"] = "paused" if paused else "waiting"
+            outcome["action"] = "skipped_paused"
+            return outcome
+
+        if photo_hash == state.get("auto_cam_last_photo_hash"):
+            state["auto_cam_skipped_count"] = int(state.get("auto_cam_skipped_count", 0)) + 1
+            state["auto_cam_proc_state"] = "waiting"
+            outcome["action"] = "skipped_duplicate"
+            return outcome
+
+        state["auto_cam_proc_state"] = "processing"
+        try:
+            result = runner(
+                jpeg_bytes,
+                filename=f"browser_auto_{frame_id}.jpg",
+                source=LIVE_CLOUD_SOURCE,
+                connect_timeout=LIVE_CLOUD_CONNECT_TIMEOUT_S,
+                read_timeout=LIVE_CLOUD_READ_TIMEOUT_S,
+                force_save=False,
+            )
+        except Exception as exc:
+            result = {"success": False, "error": f"Cloud detection failed: {exc}"}
+
+        if not isinstance(result, dict):
+            result = {"success": False, "error": "Unexpected cloud detection response."}
+
+        outcome["result"] = result
+        state["auto_cam_processed_count"] = int(state.get("auto_cam_processed_count", 0)) + 1
+        ts = now_str or datetime.now().strftime("%H:%M:%S")
+        if result.get("success"):
+            state["auto_cam_last_photo_hash"] = photo_hash
+            state["auto_cam_error_count"] = 0
+            state["auto_cam_last_error"] = None
+            state["auto_cam_last_check"] = ts
+            state["auto_cam_last_success_summary"] = f"{ts} · {_format_result_summary(result)}"
+            state["auto_cam_proc_state"] = "waiting"
+            outcome["action"] = "processed_ok"
+        else:
+            api_err_count = int(state.get("auto_cam_error_count", 0)) + 1
+            err_msg = str(result.get("error") or "Cloud detection failed.")
+            state["auto_cam_error_count"] = api_err_count
+            state["auto_cam_last_error"] = err_msg
+            if _is_fatal_cloud_error(err_msg) or api_err_count >= LIVE_CLOUD_MAX_API_ERRORS:
+                state["auto_cam_paused"] = True
+                state["auto_cam_proc_state"] = "paused"
+                outcome["pause_message"] = (
+                    f"Cloud AI monitoring paused after {api_err_count} error(s): {err_msg}"
+                )
+            else:
+                state["auto_cam_proc_state"] = "error"
+            outcome["action"] = "processed_error"
+        return outcome
+    finally:
+        # Always acknowledge AFTER processing completes so JS never gets stuck inFlight.
+        state["auto_cam_last_ack_id"] = frame_id
+        outcome["needs_rerun"] = True
 
 
 def _page_live_monitoring_auto_browser(db: Database) -> None:
@@ -1494,20 +1652,35 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
         rerun_app()
 
     cooldown_left = get_cloud_event_manager().decision_engine.cooldown_remaining()
+    capture_count = int(st.session_state.get("auto_cam_capture_count", 0))
+    processed_count = int(st.session_state.get("auto_cam_processed_count", 0))
+    skipped_count = int(st.session_state.get("auto_cam_skipped_count", 0))
+    proc_state = str(st.session_state.get("auto_cam_proc_state", "idle"))
+    last_success_summary = str(st.session_state.get("auto_cam_last_success_summary", "-"))
     cam_badge_color = {
         "active": "green",
         "requesting": "amber",
         "error": "red",
     }.get(cam_status, "gray")
+    proc_badge_color = {
+        "processing": "amber",
+        "waiting": "green",
+        "paused": "red",
+        "error": "red",
+    }.get(proc_state, "gray")
     st.markdown(
         '<div class="sf-badge-row" style="margin: 4px 0 10px 0">'
         + badge(f"Camera: {cam_status}", cam_badge_color)
+        + badge(f"State: {proc_state}", proc_badge_color)
         + (badge("Colab paused", "red") if paused else (badge("Colab ready", "green") if colab_ready else badge("Secrets missing", "amber")))
+        + badge(f"Captured: {capture_count}", "cyan")
+        + badge(f"Processed: {processed_count}", "green")
+        + (badge(f"Skipped: {skipped_count}", "gray") if skipped_count else "")
         + badge(f"Last check: {last_check}", "cyan")
-        + badge(f"Interval: {float(interval_s):.1f}s", "cyan")
         + badge(f"Cooldown: {cooldown_left:.0f}s", "amber")
         + (badge(f"API errors: {api_err_count}/{LIVE_CLOUD_MAX_API_ERRORS}", "red") if api_err_count else "")
-        + '</div>',
+        + '</div>'
+        + f'<div class="sf-sub" style="margin:0 0 10px 0">Last successful detection: <b>{esc(last_success_summary)}</b></div>',
         unsafe_allow_html=True,
     )
 
@@ -1525,6 +1698,7 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
     overlay_dets = _sanitize_overlay_detections(last_result) if running else []
     session_id = int(st.session_state.get("auto_cam_session_id", 0))
     last_ack_id = int(st.session_state.get("auto_cam_last_ack_id", 0))
+    last_status_ev_id = int(st.session_state.get("auto_cam_last_status_event_id", 0))
 
     left, right = st.columns([1.35, 1], gap="large")
     payload = None
@@ -1535,6 +1709,9 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                 active=running,
                 interval_ms=int(round(float(interval_s) * 1000)),
                 last_ack_id=last_ack_id,
+                last_status_event_id=last_status_ev_id,
+                current_status=cam_status,
+                current_status_error=cam_error,
                 jpeg_quality=0.78,
                 max_width=640,
                 facing_mode=facing_mode,
@@ -1548,67 +1725,30 @@ def _page_live_monitoring_auto_browser(db: Database) -> None:
                 "You can still capture single photos on AI Detection → Laptop Camera (Browser)."
             )
 
-    # Process component messages (strictly sequential, deduplicated).
+    # Process component messages (strictly sequential, deduplicated, always acked).
     if isinstance(payload, dict):
-        msg_type = payload.get("type")
-        if msg_type == "status":
-            ev_id = int(payload.get("event_id", 0))
-            if ev_id > int(st.session_state.get("auto_cam_last_status_event_id", 0)):
-                st.session_state["auto_cam_last_status_event_id"] = ev_id
-                new_status = str(payload.get("status", "stopped"))
-                new_error = str(payload.get("error", "") or "")
-                st.session_state["auto_cam_status"] = new_status
-                st.session_state["auto_cam_status_error"] = new_error
-                if new_status == "error" and running:
-                    st.session_state["auto_cam_running"] = False
-                rerun_app()
-        elif msg_type == "frame" and running:
-            frame_id = int(payload.get("frame_id", 0))
-            last_proc_id = int(st.session_state.get("auto_cam_last_processed_id", 0))
-            if frame_id > last_proc_id:
-                st.session_state["auto_cam_last_processed_id"] = frame_id
-                jpeg_bytes = _decode_camera_data_url(payload.get("data_url"))
-                if not jpeg_bytes:
-                    st.session_state["auto_cam_last_ack_id"] = frame_id
-                    rerun_app()
-                photo_hash = hashlib.sha256(jpeg_bytes).hexdigest()
-                if (
-                    paused
-                    or not colab_ready
-                    or photo_hash == st.session_state.get("auto_cam_last_photo_hash")
-                ):
-                    st.session_state["auto_cam_last_ack_id"] = frame_id
-                    rerun_app()
-
-                st.session_state["auto_cam_last_photo_hash"] = photo_hash
-                with st.spinner("Analyzing live browser frame with Google Colab Cloud AI..."):
-                    result = _run_colab_detection(
-                        jpeg_bytes,
-                        filename=f"browser_auto_{frame_id}.jpg",
-                        source=LIVE_CLOUD_SOURCE,
-                        connect_timeout=LIVE_CLOUD_CONNECT_TIMEOUT_S,
-                        read_timeout=LIVE_CLOUD_READ_TIMEOUT_S,
-                        force_save=False,
-                    )
-                st.session_state["auto_cam_last_ack_id"] = frame_id
-                if result.get("success"):
-                    st.session_state["auto_cam_error_count"] = 0
-                    st.session_state["auto_cam_last_error"] = None
-                    st.session_state["auto_cam_last_check"] = datetime.now().strftime("%H:%M:%S")
-                    push_result(result, "live_result")
-                else:
-                    api_err_count += 1
-                    err_msg = str(result.get("error") or "Cloud detection failed.")
-                    st.session_state["auto_cam_error_count"] = api_err_count
-                    st.session_state["auto_cam_last_error"] = err_msg
-                    if _is_fatal_cloud_error(err_msg) or api_err_count >= LIVE_CLOUD_MAX_API_ERRORS:
-                        st.session_state["auto_cam_paused"] = True
-                        flash_message(
-                            "live_message",
-                            f"Cloud AI monitoring paused after {api_err_count} error(s): {err_msg}",
-                            "error",
-                        )
-                rerun_app()
+        is_frame = payload.get("type") == "frame" and running
+        if is_frame:
+            with st.spinner("Analyzing live browser frame with Google Colab Cloud AI..."):
+                outcome = _process_auto_camera_payload(
+                    payload,
+                    st.session_state,
+                    running=running,
+                    colab_ready=colab_ready,
+                )
+        else:
+            outcome = _process_auto_camera_payload(
+                payload,
+                st.session_state,
+                running=running,
+                colab_ready=colab_ready,
+            )
+        if outcome.get("action") == "processed_ok" and outcome.get("result"):
+            push_result(outcome["result"], "live_result")
+        if outcome.get("pause_message"):
+            flash_message("live_message", outcome["pause_message"], "error")
+        if outcome.get("needs_rerun"):
+            rerun_app()
 
     with right:
         if last_result and last_result.get("success"):
@@ -3379,7 +3519,11 @@ def main() -> None:
             "colab" if is_colab_configured() else "default"
         )
     page = render_sidebar()
-    render_global_alert()
+    # Keep a fixed container slot so appearing/disappearing global alerts do not
+    # shift downstream element indices (which would remount the live camera iframe).
+    alert_slot = st.container()
+    with alert_slot:
+        render_global_alert()
     if page == "Dashboard":
         page_dashboard()
     elif page == "Live Monitoring":
